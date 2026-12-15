@@ -58,10 +58,14 @@
 环境要求：Node.js 18+（推荐 Node 20/24）与 npm。
 
 ```bash
-# 1. 安装依赖
+# 1、克隆本仓库
+git clone https://github.com/ksndjaks/node-graph-tool.git
+cd node-graph-tool
+
+# 2. 安装依赖
 npm install
 
-# 2. 启动开发服务（默认 http://localhost:5173）
+# 3. 启动开发服务（默认 http://localhost:5173）
 npm run dev
 ```
 
