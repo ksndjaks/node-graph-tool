@@ -117,8 +117,7 @@ npm run agent -- export-py --preset preset-resnet-block --out model.py
 │   └── extensions/
 │       └── deep-learning/        # 深度学习插件（算子、推导引擎、PyTorch 生成、3D 视口、预设）
 ├── scripts/agent-cli.ts          # 纯 Node 无头 Agent CLI 入口
-├── docs/AGENT_API.md             # AI Agent 开放接口详细文档
-└── SPEC.md                       # 项目架构规格说明书
+└── docs/AGENT_API.md             # AI Agent 开放接口详细文档
 ```
 
 ## 技术栈
