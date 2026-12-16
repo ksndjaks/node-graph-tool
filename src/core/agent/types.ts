@@ -13,10 +13,12 @@ import type {
   FlowPort,
   Point,
   PortSide,
+  Size,
   Viewport,
 } from '../types/graph';
 import type { CodeWorkspace, FlowProjectFile, ProjectMetadata } from '../types/project';
 import type { AlignMode, AutoLayoutOptions, BatchErrorCode } from '../types/store';
+import type { LayoutLintIssue, LayoutLintOptions, LayoutLintReport } from './layoutLinter';
 
 export type AgentErrorCode =
   | BatchErrorCode
@@ -136,7 +138,36 @@ export interface DiagramSpec {
 
 export type AgentActionResult<T> =
   | ({ ok: true; documentRevision: number } & T)
-  | { ok: false; code: AgentErrorCode; error: string; documentRevision?: number };
+  | {
+      ok: false;
+      code: AgentErrorCode;
+      error: string;
+      documentRevision?: number;
+      /** Index of the batch operation that failed; omitted when the batch as a whole failed validation. */
+      failedIndex?: number;
+    };
+
+export interface AgentMutationOptions {
+  expectedRevision?: number;
+  /**
+   * Runs the layout linter over the resulting document and attaches
+   * `layoutWarnings` / `layoutLint`. Off by default so plain writes stay cheap.
+   */
+  includeLayoutWarnings?: boolean;
+}
+
+export interface AgentLayoutWarningPayload {
+  /** Flat issue list, only present when `includeLayoutWarnings: true`. */
+  layoutWarnings?: LayoutLintIssue[];
+  /** Full lint report, only present when `includeLayoutWarnings: true`. */
+  layoutLint?: LayoutLintReport;
+}
+
+export interface AgentLayoutLintResult {
+  ok: true;
+  documentRevision: number;
+  report: LayoutLintReport;
+}
 
 export interface AgentCapabilitiesResult {
   ok: true;
@@ -171,18 +202,250 @@ export interface AgentCapabilitiesResult {
   };
 }
 
+/** Filters shared by every capability query. */
+export interface AgentCapabilitiesFilterOptions {
+  /** Restrict node types to this registry group. */
+  group?: string;
+  /** Restrict node types and presets to this extension id. */
+  extension?: string;
+}
+
+export interface AgentCompactCapabilitiesOptions extends AgentCapabilitiesFilterOptions {
+  detail: 'compact';
+}
+
+export interface AgentFullCapabilitiesOptions extends AgentCapabilitiesFilterOptions {
+  detail?: 'full';
+}
+
+export type AgentCapabilitiesOptions = AgentCompactCapabilitiesOptions | AgentFullCapabilitiesOptions;
+
+/**
+ * Token-lean node type descriptor. Ports are encoded as `id` strings with a `@side`
+ * suffix only when they sit on a non-default side (inputs default to `left`, outputs to
+ * `right`), e.g. `"in"`, `"aux@top"`.
+ */
+export interface AgentCompactNodeTypeCapability {
+  type: string;
+  label: string;
+  group?: string;
+  inputs?: string[];
+  outputs?: string[];
+}
+
+export interface AgentCompactExtensionCapability {
+  id: string;
+  enabled: boolean;
+  presets: string[];
+}
+
+/** Compact inventory: no descriptions, default sizes, icons or format tables. */
+export interface AgentCompactCapabilitiesResult {
+  ok: true;
+  documentRevision: number;
+  detail: 'compact';
+  nodeTypes: AgentCompactNodeTypeCapability[];
+  extensions: AgentCompactExtensionCapability[];
+}
+
+export interface AgentGraphCounts {
+  nodes: number;
+  edges: number;
+  stickyNotes: number;
+  groups: number;
+  itemNotes: number;
+}
+
+export interface AgentGraphSummaryFilterOptions {
+  /**
+   * When set, `nodes` is narrowed to these ids and `edges` to the edges incident to
+   * them. `counts` always describes the whole document.
+   */
+  nodeIds?: string[];
+}
+
+export interface AgentCompactGraphSummaryOptions extends AgentGraphSummaryFilterOptions {
+  detail: 'compact';
+}
+
+export interface AgentNormalGraphSummaryOptions extends AgentGraphSummaryFilterOptions {
+  detail: 'normal';
+}
+
+export interface AgentFullGraphSummaryOptions extends AgentGraphSummaryFilterOptions {
+  detail?: 'full';
+}
+
+export type AgentGraphSummaryOptions =
+  | AgentCompactGraphSummaryOptions
+  | AgentNormalGraphSummaryOptions
+  | AgentFullGraphSummaryOptions;
+
+export interface AgentGraphBBox {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  width: number;
+  height: number;
+}
+
+export interface AgentCompactGraphNode {
+  id: string;
+  type: string;
+  title: string;
+  bbox: AgentGraphBBox;
+  rotation: number;
+}
+
+export interface AgentCompactGraphEdge {
+  id: string;
+  source: string;
+  target: string;
+  sourceHandle: string | null;
+  targetHandle: string | null;
+  label?: string;
+}
+
+export interface AgentCompactGraphSticky {
+  id: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  rotation: number;
+  /** First characters only: compact summaries never inline a whole note. */
+  preview: string;
+}
+
+export interface AgentCompactGraphGroup {
+  id: string;
+  title: string;
+  collapsed: boolean;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  memberNodeIds: string[];
+  memberStickyIds: string[];
+}
+
+/** Orientation-only document summary: ids, geometry and topology, never payloads. */
+export interface AgentCompactGraphSummaryResult {
+  ok: true;
+  documentRevision: number;
+  detail: 'compact';
+  metadata: Pick<ProjectMetadata, 'id' | 'name' | 'description'>;
+  counts: AgentGraphCounts;
+  nodes: AgentCompactGraphNode[];
+  edges: AgentCompactGraphEdge[];
+  stickyNotes: AgentCompactGraphSticky[];
+  groups: AgentCompactGraphGroup[];
+  itemNoteIds: string[];
+}
+
+export interface AgentNoteSummary {
+  author?: string;
+  exportAsCodeComment?: boolean;
+  length: number;
+  preview: string;
+}
+
+export interface AgentNormalPort {
+  id: string;
+  label?: string;
+  position?: PortSide;
+}
+
+export interface AgentNormalGraphNode {
+  id: string;
+  type: string;
+  title: string;
+  position: Point;
+  size: Size;
+  rotation: number;
+  bbox: AgentGraphBBox;
+  inputs: AgentNormalPort[];
+  outputs: AgentNormalPort[];
+  /** Base64 payloads collapse to a placeholder and long text is truncated. */
+  customProps: Record<string, unknown>;
+  note?: AgentNoteSummary;
+}
+
+export interface AgentNormalGraphEdge {
+  id: string;
+  source: string;
+  target: string;
+  sourceHandle: string | null;
+  targetHandle: string | null;
+  label?: string;
+  pathStyle?: EdgePathStyle;
+  arrowStyle?: EdgeArrowStyle;
+  dashed?: boolean;
+  strokeColor?: string;
+  strokeWidth?: number;
+  note?: AgentNoteSummary;
+}
+
+export interface AgentNormalGraphSticky {
+  id: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  color: string;
+  rotation: number;
+  author?: string;
+  content: string;
+  contentLength: number;
+  truncated: boolean;
+}
+
+export interface AgentNormalGraphGroup {
+  id: string;
+  title: string;
+  description?: string;
+  color: string;
+  collapsed: boolean;
+  memberNodeIds: string[];
+  memberStickyIds: string[];
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface AgentEvaluationErrorSummary {
+  code: string;
+  message: string;
+  nodeId?: string;
+  edgeId?: string;
+  extensionId?: string;
+}
+
+/** Structural summary with ports, sanitized custom props and an error digest. */
+export interface AgentNormalGraphSummaryResult {
+  ok: true;
+  documentRevision: number;
+  detail: 'normal';
+  metadata: ProjectMetadata;
+  viewport: Viewport;
+  counts: AgentGraphCounts;
+  nodes: AgentNormalGraphNode[];
+  edges: AgentNormalGraphEdge[];
+  stickyNotes: AgentNormalGraphSticky[];
+  groups: AgentNormalGraphGroup[];
+  itemNotes: Record<string, AgentNoteSummary>;
+  evaluationErrors: AgentEvaluationErrorSummary[];
+  evaluationMetrics?: Record<string, number | string>;
+}
+
 export interface AgentGraphSummaryResult {
   ok: true;
   documentRevision: number;
   metadata: ProjectMetadata;
   viewport: Viewport;
-  counts: {
-    nodes: number;
-    edges: number;
-    stickyNotes: number;
-    groups: number;
-    itemNotes: number;
-  };
+  counts: AgentGraphCounts;
   nodes: CoreNode[];
   edges: CoreEdge[];
   stickyNotes: StickyNoteAnnotation[];
@@ -200,16 +463,23 @@ export interface CapturePreviewPngOptions {
 }
 
 export interface NodeGraphAgentApi {
-  getCapabilities: () => AgentCapabilitiesResult;
-  getGraphSummary: () => AgentGraphSummaryResult;
+  getCapabilities(): AgentCapabilitiesResult;
+  getCapabilities(options: AgentCompactCapabilitiesOptions): AgentCompactCapabilitiesResult;
+  getCapabilities(options?: AgentFullCapabilitiesOptions): AgentCapabilitiesResult;
+  getGraphSummary(): AgentGraphSummaryResult;
+  getGraphSummary(options: AgentCompactGraphSummaryOptions): AgentCompactGraphSummaryResult;
+  getGraphSummary(options: AgentNormalGraphSummaryOptions): AgentNormalGraphSummaryResult;
+  getGraphSummary(options?: AgentFullGraphSummaryOptions): AgentGraphSummaryResult;
+  /** Pure layout diagnostics for the current document; never mutates the project. */
+  lintLayout(options?: LayoutLintOptions): AgentLayoutLintResult;
   buildDiagram: (
     spec: DiagramSpec,
-    options?: { expectedRevision?: number },
-  ) => AgentActionResult<{ createdNodeIds: string[]; createdEdgeIds: string[]; project: FlowProjectFile }>;
+    options?: AgentMutationOptions,
+  ) => AgentActionResult<{ createdNodeIds: string[]; createdEdgeIds: string[]; project: FlowProjectFile } & AgentLayoutWarningPayload>;
   applyOperations: (
     operations: AgentOperation[],
-    options?: { expectedRevision?: number },
-  ) => AgentActionResult<{ appliedCount: number; project: FlowProjectFile }>;
+    options?: AgentMutationOptions,
+  ) => AgentActionResult<{ appliedCount: number; project: FlowProjectFile } & AgentLayoutWarningPayload>;
   loadPreset: (presetId: string) => AgentActionResult<{ presetId: string; project: FlowProjectFile }>;
   importProject: (project: FlowProjectFile | string) => AgentActionResult<{ project: FlowProjectFile }>;
   exportFlowJson: () => { ok: true; documentRevision: number; project: FlowProjectFile; json: string };

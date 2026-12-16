@@ -51,7 +51,7 @@ export interface BridgeSessionInfo {
 
 export interface BridgeCommand {
   commandId: string;
-  kind: 'capabilities' | 'state' | 'operations' | 'diagram' | 'preset' | 'export';
+  kind: 'capabilities' | 'state' | 'lint' | 'operations' | 'diagram' | 'preset' | 'export';
   payload: Record<string, unknown>;
 }
 
@@ -92,6 +92,44 @@ const DEFAULT_DEDUPE_TTL_MS = 300_000;
 const DEFAULT_POLL_TIMEOUT_MS = 20_000;
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+
+type BridgeReadCommandKind = 'capabilities' | 'state' | 'lint';
+
+const READ_DETAIL_VALUES: Record<'capabilities' | 'state', readonly string[]> = {
+  capabilities: ['compact', 'full'],
+  state: ['compact', 'normal', 'full'],
+};
+
+/**
+ * Translates GET query parameters (`detail`, `group`, `extension`, `nodeIds`) into the
+ * command payload the browser tab receives, so the two sides share one filter contract.
+ */
+function readQueryPayload(
+  kind: BridgeReadCommandKind,
+  searchParams: URLSearchParams,
+): { ok: true; payload: Record<string, unknown> } | { ok: false; error: string } {
+  const payload: Record<string, unknown> = {};
+  if (kind !== 'lint') {
+    const detail = searchParams.get('detail')?.trim() ?? '';
+    if (detail) {
+      const allowed = READ_DETAIL_VALUES[kind];
+      if (!allowed.includes(detail)) {
+        return { ok: false, error: `detail 必须是 ${allowed.join(' / ')} 之一` };
+      }
+      payload.detail = detail;
+    }
+  }
+  const group = searchParams.get('group')?.trim() ?? '';
+  if (group) payload.group = group;
+  const extension = searchParams.get('extension')?.trim() ?? '';
+  if (extension) payload.extension = extension;
+  const nodeIds = [...new Set(searchParams.getAll('nodeIds')
+    .flatMap((value) => value.split(','))
+    .map((value) => value.trim())
+    .filter((value) => value.length > 0))];
+  if (nodeIds.length > 0) payload.nodeIds = nodeIds;
+  return { ok: true, payload };
+}
 
 export function isLoopbackAddress(address: string | undefined): boolean {
   if (!address) return false;
@@ -575,7 +613,11 @@ export function createAgentBridgeController(options: AgentBridgeOptions = {}) {
       return;
     }
 
-    if (pathname === '/api/agent/capabilities' || pathname === '/api/agent/state') {
+    if (
+      pathname === '/api/agent/capabilities'
+      || pathname === '/api/agent/state'
+      || pathname === '/api/agent/lint'
+    ) {
       if (method !== 'GET') {
         sendJson(res, 405, errorBody('METHOD_NOT_ALLOWED', `${pathname} 仅支持 GET 请求`));
         return;
@@ -583,9 +625,27 @@ export function createAgentBridgeController(options: AgentBridgeOptions = {}) {
       const requestedSessionId = parsedUrl.searchParams.get('sessionId')?.trim() || undefined;
       const requestId = parsedUrl.searchParams.get('requestId')?.trim()
         || (typeof headers['x-request-id'] === 'string' ? headers['x-request-id'].trim() : undefined);
-      const kind = pathname === '/api/agent/capabilities' ? 'capabilities' : 'state';
+      const kind: BridgeCommand['kind'] = pathname === '/api/agent/capabilities'
+        ? 'capabilities'
+        : pathname === '/api/agent/state'
+          ? 'state'
+          : 'lint';
+      const queryPayload = readQueryPayload(kind, parsedUrl.searchParams);
+      if (!queryPayload.ok) {
+        sendJson(res, 400, errorBody('INVALID_PAYLOAD', queryPayload.error));
+        return;
+      }
+      // Filters are part of the dedupe identity: the same requestId must not replay a
+      // compact answer for a later full query.
+      const dedupeParams = new URLSearchParams(parsedUrl.searchParams);
+      dedupeParams.delete('sessionId');
+      dedupeParams.delete('requestId');
+      dedupeParams.sort();
+      const dedupeScope = dedupeParams.toString().length > 0
+        ? `${pathname}?${dedupeParams.toString()}`
+        : pathname;
 
-      const result = await executeWithDedupe(pathname, requestedSessionId, requestId, async () => {
+      const result = await executeWithDedupe(dedupeScope, requestedSessionId, requestId, async () => {
         const resolved = resolveTargetSession(requestedSessionId);
         if (!resolved.ok) {
           return {
@@ -593,7 +653,7 @@ export function createAgentBridgeController(options: AgentBridgeOptions = {}) {
             body: errorBody(resolved.code, resolved.error, resolved.details ? { details: resolved.details } : {}),
           };
         }
-        return dispatchToSession(resolved.session, kind, {});
+        return dispatchToSession(resolved.session, kind, queryPayload.payload);
       });
       sendJson(res, result.status, result.body);
       return;
@@ -651,6 +711,14 @@ export function createAgentBridgeController(options: AgentBridgeOptions = {}) {
           return;
         }
       }
+      const includeLayoutWarnings = body.includeLayoutWarnings;
+      if (includeLayoutWarnings !== undefined && typeof includeLayoutWarnings !== 'boolean') {
+        sendJson(res, 400, errorBody('INVALID_PAYLOAD', 'includeLayoutWarnings 必须是布尔值'));
+        return;
+      }
+      const commandPayload = (kind === 'operations' || kind === 'diagram') && includeLayoutWarnings !== undefined
+        ? { ...body, includeLayoutWarnings }
+        : body;
 
       const result = await executeWithDedupe(pathname, requestedSessionId, requestId, async () => {
         const resolved = resolveTargetSession(requestedSessionId);
@@ -660,7 +728,7 @@ export function createAgentBridgeController(options: AgentBridgeOptions = {}) {
             body: errorBody(resolved.code, resolved.error, resolved.details ? { details: resolved.details } : {}),
           };
         }
-        return dispatchToSession(resolved.session, kind, body);
+        return dispatchToSession(resolved.session, kind, commandPayload);
       });
       sendJson(res, result.status, result.body);
       return;

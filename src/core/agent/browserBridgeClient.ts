@@ -6,9 +6,10 @@ interface BridgeBootstrapConfig {
   basePath: string;
 }
 
-interface BridgeCommandPayload {
+/** One queued bridge command as the browser tab receives it. */
+export interface BridgeCommandPayload {
   commandId: string;
-  kind: 'capabilities' | 'state' | 'operations' | 'diagram' | 'preset' | 'export';
+  kind: 'capabilities' | 'state' | 'lint' | 'operations' | 'diagram' | 'preset' | 'export';
   payload: Record<string, unknown>;
 }
 
@@ -64,7 +65,23 @@ async function hasMounted3dViewport(api: NodeGraphAgentApi): Promise<boolean> {
   return caps.extensions.some((ext) => ext.enabled && ext.capabilities?.has3dViewport === true);
 }
 
-async function executeBridgeCommand(
+function readTrimmedString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function readNodeIdList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const ids = [...new Set(value
+    .filter((item): item is string => typeof item === 'string')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0))];
+  return ids.length > 0 ? ids : undefined;
+}
+
+/** Executes one queued bridge command against the tab's Agent SDK. */
+export async function executeBridgeCommand(
   api: NodeGraphAgentApi,
   command: BridgeCommandPayload,
 ): Promise<{ status: number; response: Record<string, unknown> }> {
@@ -72,10 +89,24 @@ async function executeBridgeCommand(
   try {
     switch (command.kind) {
       case 'capabilities': {
-        return { status: 200, response: api.getCapabilities() as unknown as Record<string, unknown> };
+        const group = readTrimmedString(payload.group);
+        const extension = readTrimmedString(payload.extension);
+        const capabilities = payload.detail === 'compact'
+          ? api.getCapabilities({ detail: 'compact', group, extension })
+          : api.getCapabilities({ detail: 'full', group, extension });
+        return { status: 200, response: capabilities as unknown as Record<string, unknown> };
       }
       case 'state': {
-        return { status: 200, response: api.getGraphSummary() as unknown as Record<string, unknown> };
+        const nodeIds = readNodeIdList(payload.nodeIds);
+        const summary = payload.detail === 'compact'
+          ? api.getGraphSummary({ detail: 'compact', nodeIds })
+          : payload.detail === 'normal'
+            ? api.getGraphSummary({ detail: 'normal', nodeIds })
+            : api.getGraphSummary({ nodeIds });
+        return { status: 200, response: summary as unknown as Record<string, unknown> };
+      }
+      case 'lint': {
+        return { status: 200, response: api.lintLayout() as unknown as Record<string, unknown> };
       }
       case 'operations': {
         const expectedRevision = typeof payload.expectedRevision === 'number'
@@ -83,7 +114,7 @@ async function executeBridgeCommand(
           : undefined;
         const result = api.applyOperations(
           payload.operations as AgentOperation[],
-          { expectedRevision },
+          { expectedRevision, includeLayoutWarnings: payload.includeLayoutWarnings === true },
         );
         return {
           status: result.ok ? 200 : statusForErrorCode(result.code),
@@ -96,7 +127,7 @@ async function executeBridgeCommand(
           : undefined;
         const result = api.buildDiagram(
           payload.spec as DiagramSpec,
-          { expectedRevision },
+          { expectedRevision, includeLayoutWarnings: payload.includeLayoutWarnings === true },
         );
         return {
           status: result.ok ? 200 : statusForErrorCode(result.code),

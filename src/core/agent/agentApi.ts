@@ -1,15 +1,41 @@
-import { computeDagreLayout, detectCycle, getRotatedAABB, normalizeRotation, runExtensionPipeline } from '../engine';
+import {
+  computeDagreLayout,
+  detectCycle,
+  getRotatedAABB,
+  normalizeRotation,
+  resolveNodeRect,
+  runExtensionPipeline,
+} from '../engine';
 import { extensionRegistry, nodeRegistry, resolveNodePorts } from '../registry';
 import { useFlowStore } from '../store';
 import { serializeFlowProject } from '../store/persistence';
 import type { GroupFrameAnnotation, ItemNoteAnnotation, StickyNoteAnnotation } from '../types/annotations';
-import type { CoreEdge, CoreNode, PortSide } from '../types/graph';
+import type { NodeTypeDefinition } from '../types/extension';
+import type { CoreEdge, CoreNode, FlowPort, PortSide } from '../types/graph';
+import type { FlowProjectFile } from '../types/project';
 import type { FlowDocumentSnapshot } from '../types/store';
 import { cloneValue, createId, nowIso } from '../utils/id';
+import { lintLayout as runLayoutLint } from './layoutLinter';
+import type { LayoutLintOptions } from './layoutLinter';
 import { exportGraphToSvg } from './svgExporter';
 import type {
+  AgentCapabilitiesFilterOptions,
+  AgentCapabilitiesOptions,
   AgentCapabilitiesResult,
+  AgentCompactCapabilitiesOptions,
+  AgentCompactCapabilitiesResult,
+  AgentCompactGraphSummaryOptions,
+  AgentCompactGraphSummaryResult,
+  AgentEvaluationErrorSummary,
+  AgentGraphBBox,
+  AgentGraphCounts,
+  AgentGraphSummaryOptions,
   AgentGraphSummaryResult,
+  AgentLayoutLintResult,
+  AgentLayoutWarningPayload,
+  AgentNormalGraphSummaryOptions,
+  AgentNormalGraphSummaryResult,
+  AgentNoteSummary,
   AgentNoteInput,
   AgentOperation,
   CapturePreviewPngOptions,
@@ -549,6 +575,375 @@ async function rasterizeSvgToPngDataUrl(
   return canvas.toDataURL('image/png');
 }
 
+const PORT_DEFAULT_SIDE: Record<'input' | 'output', PortSide> = { input: 'left', output: 'right' };
+const COMPACT_PREVIEW_CHARS = 80;
+const NORMAL_PREVIEW_CHARS = 120;
+const NORMAL_TEXT_LIMIT = 512;
+const MAX_CUSTOM_VALUE_DEPTH = 3;
+const BASE64_DATA_URI_PATTERN = /^data:[\w.+-]+\/[\w.+-]+;base64,/i;
+
+/**
+ * Encodes ports as `id` strings, appending `@side` only for non-default sides, so a
+ * compact capability listing stays small without losing port placement.
+ */
+function encodeCompactPortIds(ports: FlowPort[] | undefined, kind: 'input' | 'output'): string[] | undefined {
+  if (!ports || ports.length === 0) return undefined;
+  const fallback = PORT_DEFAULT_SIDE[kind];
+  return ports.map((port) => (port.position && port.position !== fallback ? `${port.id}@${port.position}` : port.id));
+}
+
+function normalizeNodeIdFilter(nodeIds: string[] | undefined): string[] | undefined {
+  if (!nodeIds) return undefined;
+  const unique = [...new Set(nodeIds
+    .filter((id): id is string => typeof id === 'string')
+    .map((id) => id.trim())
+    .filter((id) => id.length > 0))];
+  return unique.length > 0 ? unique : undefined;
+}
+
+function summarizeText(text: string, limit: number): string {
+  const flattened = text.replace(/\s+/g, ' ').trim();
+  if (flattened.length <= limit) return flattened;
+  return `${flattened.slice(0, limit)}…`;
+}
+
+function summarizeNote(note: ItemNoteAnnotation | undefined): AgentNoteSummary | undefined {
+  if (!note) return undefined;
+  return {
+    ...(note.author !== undefined ? { author: note.author } : {}),
+    ...(note.exportAsCodeComment !== undefined ? { exportAsCodeComment: note.exportAsCodeComment } : {}),
+    length: note.content.length,
+    preview: summarizeText(note.content, NORMAL_PREVIEW_CHARS),
+  };
+}
+
+/** Collapses embedded base64 payloads and truncates oversized text such as code blobs. */
+function sanitizeCustomValue(value: unknown, depth: number): unknown {
+  if (typeof value === 'string') {
+    if (BASE64_DATA_URI_PATTERN.test(value)) return `[base64 omitted: ${value.length} chars]`;
+    if (value.length > NORMAL_TEXT_LIMIT) return `${value.slice(0, NORMAL_TEXT_LIMIT)}…[${value.length} chars]`;
+    return value;
+  }
+  if (Array.isArray(value)) {
+    if (depth >= MAX_CUSTOM_VALUE_DEPTH) return `[${value.length} items]`;
+    return value.map((item) => sanitizeCustomValue(item, depth + 1));
+  }
+  if (value !== null && typeof value === 'object') {
+    if (depth >= MAX_CUSTOM_VALUE_DEPTH) return '[object]';
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>)
+      .map(([key, item]) => [key, sanitizeCustomValue(item, depth + 1)]));
+  }
+  return value;
+}
+
+function sanitizeCustomProps(props: Record<string, unknown> | undefined): Record<string, unknown> {
+  const source = props ?? {};
+  return Object.fromEntries(Object.entries(source).map(([key, value]) => [key, sanitizeCustomValue(value, 0)]));
+}
+
+function toGraphBBox(rect: { minX: number; minY: number; maxX: number; maxY: number; width: number; height: number }): AgentGraphBBox {
+  return { minX: rect.minX, minY: rect.minY, maxX: rect.maxX, maxY: rect.maxY, width: rect.width, height: rect.height };
+}
+
+function resolveNodeBBox(node: CoreNode): AgentGraphBBox {
+  return toGraphBBox(getRotatedAABB(resolveNodeRect(node), node.rotation));
+}
+
+function listCapabilityNodeDefinitions(options?: AgentCapabilitiesFilterOptions): NodeTypeDefinition[] {
+  let definitions = nodeRegistry.list();
+  const group = options?.group?.trim();
+  if (group) definitions = definitions.filter((definition) => definition.group === group);
+  const extensionId = options?.extension?.trim();
+  if (extensionId) {
+    const owned = new Set((extensionRegistry.get(extensionId)?.nodeTypes ?? []).map((nodeType) => nodeType.type));
+    definitions = definitions.filter((definition) => owned.has(definition.type));
+  }
+  return definitions;
+}
+
+function listCapabilityExtensions(extensionId: string | undefined) {
+  const target = extensionId?.trim();
+  const extensions = extensionRegistry.list();
+  return target ? extensions.filter((extension) => extension.id === target) : extensions;
+}
+
+/** Runs the layout linter over the live document without touching it. */
+function lintCurrentLayout(options?: LayoutLintOptions): AgentLayoutLintResult {
+  const state = useFlowStore.getState();
+  return {
+    ok: true,
+    documentRevision: state.documentRevision,
+    report: runLayoutLint(state.exportProject(), options),
+  };
+}
+
+function buildLayoutWarnings(project: FlowProjectFile, includeLayoutWarnings: boolean | undefined): AgentLayoutWarningPayload {
+  if (!includeLayoutWarnings) return {};
+  const report = runLayoutLint(project);
+  return { layoutWarnings: report.issues, layoutLint: report };
+}
+
+function getCapabilities(): AgentCapabilitiesResult;
+function getCapabilities(options: AgentCompactCapabilitiesOptions): AgentCompactCapabilitiesResult;
+function getCapabilities(options?: AgentCapabilitiesOptions): AgentCapabilitiesResult | AgentCompactCapabilitiesResult {
+  const state = useFlowStore.getState();
+  const enabledSet = new Set(state.metadata.enabledExtensions);
+  const definitions = listCapabilityNodeDefinitions(options);
+  const extensions = listCapabilityExtensions(options?.extension);
+
+  if (options?.detail === 'compact') {
+    return {
+      ok: true,
+      documentRevision: state.documentRevision,
+      detail: 'compact',
+      nodeTypes: definitions.map((definition) => ({
+        type: definition.type,
+        label: definition.label,
+        ...(definition.group !== undefined ? { group: definition.group } : {}),
+        ...(definition.inputs?.length ? { inputs: encodeCompactPortIds(definition.inputs, 'input') } : {}),
+        ...(definition.outputs?.length ? { outputs: encodeCompactPortIds(definition.outputs, 'output') } : {}),
+      })),
+      extensions: extensions.map((extension) => ({
+        id: extension.id,
+        enabled: enabledSet.has(extension.id),
+        presets: (extension.presets ?? []).map((preset) => preset.id),
+      })),
+    };
+  }
+
+  return {
+    ok: true,
+    documentRevision: state.documentRevision,
+    nodeTypes: definitions.map((definition) => ({
+      type: definition.type,
+      label: definition.label,
+      group: definition.group,
+      description: definition.description,
+      defaultSize: definition.defaultSize,
+      accentColor: definition.accentColor,
+      iconKey: definition.iconKey,
+      defaultCustomProps: definition.defaultData?.customProps
+        ? cloneValue(definition.defaultData.customProps)
+        : undefined,
+      inputs: definition.inputs,
+      outputs: definition.outputs,
+      supportsDynamicPorts: definition.supportsDynamicPorts,
+    })),
+    extensions: extensions.map((extension) => ({
+      id: extension.id,
+      name: extension.name,
+      version: extension.version,
+      enabled: enabledSet.has(extension.id),
+      presets: (extension.presets ?? []).map((preset) => ({
+        id: preset.id,
+        name: preset.name,
+        description: preset.description,
+      })),
+      capabilities: extension.agentCapabilities?.describeCapabilities?.(),
+    })),
+    formats: {
+      export: ['flow-json', 'svg', 'png-2d', 'png-3d', 'code'],
+      edgePathStyles: ['bezier', 'straight', 'step', 'smoothstep'],
+      edgeArrowStyles: ['end', 'none', 'start', 'both'],
+      portSides: ['left', 'right', 'top', 'bottom'] satisfies PortSide[],
+      alignModes: ['left', 'center-x', 'right', 'top', 'center-y', 'bottom'],
+    },
+  };
+}
+
+function getGraphSummary(): AgentGraphSummaryResult;
+function getGraphSummary(options: AgentCompactGraphSummaryOptions): AgentCompactGraphSummaryResult;
+function getGraphSummary(options: AgentNormalGraphSummaryOptions): AgentNormalGraphSummaryResult;
+function getGraphSummary(options?: AgentGraphSummaryOptions):
+  | AgentGraphSummaryResult
+  | AgentCompactGraphSummaryResult
+  | AgentNormalGraphSummaryResult {
+  const state = useFlowStore.getState();
+  const nodeIdFilter = normalizeNodeIdFilter(options?.nodeIds);
+  const nodeSet = nodeIdFilter ? new Set(nodeIdFilter) : null;
+  const nodes = nodeSet ? state.nodes.filter((node) => nodeSet.has(node.id)) : state.nodes;
+  const edges = nodeSet
+    ? state.edges.filter((edge) => nodeSet.has(edge.source) || nodeSet.has(edge.target))
+    : state.edges;
+  const returnedEdgeIds = new Set(edges.map((edge) => edge.id));
+  // counts always describe the whole document, even when nodeIds narrows the payload.
+  const counts: AgentGraphCounts = {
+    nodes: state.nodes.length,
+    edges: state.edges.length,
+    stickyNotes: state.stickyNotes.length,
+    groups: state.groups.length,
+    itemNotes: Object.keys(state.itemNotes).length,
+  };
+  const includeItemNote = (id: string): boolean => !nodeSet || nodeSet.has(id) || returnedEdgeIds.has(id);
+  const detail = options?.detail ?? 'full';
+
+  if (detail === 'compact') {
+    return {
+      ok: true,
+      documentRevision: state.documentRevision,
+      detail: 'compact',
+      metadata: {
+        id: state.metadata.id,
+        name: state.metadata.name,
+        ...(state.metadata.description !== undefined ? { description: state.metadata.description } : {}),
+      },
+      counts,
+      nodes: nodes.map((node) => ({
+        id: node.id,
+        type: node.type,
+        title: node.data.title,
+        bbox: resolveNodeBBox(node),
+        rotation: normalizeRotation(node.rotation),
+      })),
+      edges: edges.map((edge) => ({
+        id: edge.id,
+        source: edge.source,
+        target: edge.target,
+        sourceHandle: edge.sourceHandle ?? null,
+        targetHandle: edge.targetHandle ?? null,
+        ...(edge.label !== undefined ? { label: summarizeText(edge.label, COMPACT_PREVIEW_CHARS) } : {}),
+      })),
+      stickyNotes: state.stickyNotes.map((sticky) => ({
+        id: sticky.id,
+        x: sticky.x,
+        y: sticky.y,
+        width: sticky.width,
+        height: sticky.height,
+        rotation: normalizeRotation(sticky.rotation),
+        preview: summarizeText(sticky.content, COMPACT_PREVIEW_CHARS),
+      })),
+      groups: state.groups.map((group) => ({
+        id: group.id,
+        title: group.title,
+        collapsed: group.collapsed,
+        x: group.x,
+        y: group.y,
+        width: group.width,
+        height: group.height,
+        memberNodeIds: [...group.memberNodeIds],
+        memberStickyIds: [...group.memberStickyIds],
+      })),
+      itemNoteIds: Object.keys(state.itemNotes).filter(includeItemNote),
+    };
+  }
+
+  if (detail === 'normal') {
+    const evaluationErrors: AgentEvaluationErrorSummary[] = (state.evaluation?.errors ?? []).map((error) => ({
+      code: error.code,
+      message: error.message,
+      ...(error.nodeId !== undefined ? { nodeId: error.nodeId } : {}),
+      ...(error.edgeId !== undefined ? { edgeId: error.edgeId } : {}),
+      ...(error.extensionId !== undefined ? { extensionId: error.extensionId } : {}),
+    }));
+    const itemNotes: Record<string, AgentNoteSummary> = {};
+    for (const [id, note] of Object.entries(state.itemNotes)) {
+      if (!includeItemNote(id)) continue;
+      const summary = summarizeNote(note);
+      if (summary) itemNotes[id] = summary;
+    }
+    return {
+      ok: true,
+      documentRevision: state.documentRevision,
+      detail: 'normal',
+      metadata: cloneValue(state.metadata),
+      viewport: cloneValue(state.viewport),
+      counts,
+      nodes: nodes.map((node) => {
+        const rect = resolveNodeRect(node);
+        const ports = resolveNodePorts(node);
+        const note = summarizeNote(state.itemNotes[node.id]);
+        return {
+          id: node.id,
+          type: node.type,
+          title: node.data.title,
+          position: { ...node.position },
+          size: { width: rect.width, height: rect.height },
+          rotation: normalizeRotation(node.rotation),
+          bbox: toGraphBBox(getRotatedAABB(rect, node.rotation)),
+          inputs: ports.inputs.map((port) => ({
+            id: port.id,
+            ...(port.label !== undefined ? { label: port.label } : {}),
+            ...(port.position !== undefined ? { position: port.position } : {}),
+          })),
+          outputs: ports.outputs.map((port) => ({
+            id: port.id,
+            ...(port.label !== undefined ? { label: port.label } : {}),
+            ...(port.position !== undefined ? { position: port.position } : {}),
+          })),
+          customProps: sanitizeCustomProps(node.data.customProps),
+          ...(note !== undefined ? { note } : {}),
+        };
+      }),
+      edges: edges.map((edge) => {
+        const note = summarizeNote(state.itemNotes[edge.id]);
+        return {
+          id: edge.id,
+          source: edge.source,
+          target: edge.target,
+          sourceHandle: edge.sourceHandle ?? null,
+          targetHandle: edge.targetHandle ?? null,
+          ...(edge.label !== undefined ? { label: edge.label } : {}),
+          ...(edge.pathStyle !== undefined ? { pathStyle: edge.pathStyle } : {}),
+          ...(edge.arrowStyle !== undefined ? { arrowStyle: edge.arrowStyle } : {}),
+          ...(edge.dashed !== undefined ? { dashed: edge.dashed } : {}),
+          ...(edge.strokeColor !== undefined ? { strokeColor: edge.strokeColor } : {}),
+          ...(edge.strokeWidth !== undefined ? { strokeWidth: edge.strokeWidth } : {}),
+          ...(note !== undefined ? { note } : {}),
+        };
+      }),
+      stickyNotes: state.stickyNotes.map((sticky) => ({
+        id: sticky.id,
+        x: sticky.x,
+        y: sticky.y,
+        width: sticky.width,
+        height: sticky.height,
+        color: sticky.color,
+        rotation: normalizeRotation(sticky.rotation),
+        ...(sticky.author !== undefined ? { author: sticky.author } : {}),
+        content: sticky.content.length > NORMAL_TEXT_LIMIT
+          ? `${sticky.content.slice(0, NORMAL_TEXT_LIMIT)}…`
+          : sticky.content,
+        contentLength: sticky.content.length,
+        truncated: sticky.content.length > NORMAL_TEXT_LIMIT,
+      })),
+      groups: state.groups.map((group) => ({
+        id: group.id,
+        title: group.title,
+        ...(group.description !== undefined ? { description: group.description } : {}),
+        color: group.color,
+        collapsed: group.collapsed,
+        memberNodeIds: [...group.memberNodeIds],
+        memberStickyIds: [...group.memberStickyIds],
+        x: group.x,
+        y: group.y,
+        width: group.width,
+        height: group.height,
+      })),
+      itemNotes,
+      evaluationErrors,
+      ...(state.evaluation?.metrics ? { evaluationMetrics: cloneValue(state.evaluation.metrics) } : {}),
+    };
+  }
+
+  const itemNotes = nodeSet
+    ? Object.fromEntries(Object.entries(state.itemNotes).filter(([id]) => includeItemNote(id)))
+    : state.itemNotes;
+  return {
+    ok: true,
+    documentRevision: state.documentRevision,
+    metadata: cloneValue(state.metadata),
+    viewport: cloneValue(state.viewport),
+    counts,
+    nodes: cloneValue(nodes),
+    edges: cloneValue(edges),
+    stickyNotes: cloneValue(state.stickyNotes),
+    groups: cloneValue(state.groups),
+    itemNotes: cloneValue(itemNotes),
+    evaluation: state.evaluation ? cloneValue(state.evaluation) : undefined,
+    codeWorkspace: state.codeWorkspace ? cloneValue(state.codeWorkspace) : undefined,
+  };
+}
+
 export interface AgentApiDeps {
   waitForRenderSettled?: () => Promise<void>;
   rasterizeSvg?: (svg: string, width: number, height: number, scale: number) => Promise<string>;
@@ -561,80 +956,29 @@ export function createAgentApi(deps: AgentApiDeps = {}): NodeGraphAgentApi {
   const rasterizeSvg = deps.rasterizeSvg ?? rasterizeSvgToPngDataUrl;
 
   return {
-    getCapabilities(): AgentCapabilitiesResult {
-      const state = useFlowStore.getState();
-      const enabledSet = new Set(state.metadata.enabledExtensions);
-      return {
-        ok: true,
-        documentRevision: state.documentRevision,
-        nodeTypes: nodeRegistry.list().map((definition) => ({
-          type: definition.type,
-          label: definition.label,
-          group: definition.group,
-          description: definition.description,
-          defaultSize: definition.defaultSize,
-          accentColor: definition.accentColor,
-          iconKey: definition.iconKey,
-          defaultCustomProps: definition.defaultData?.customProps
-            ? cloneValue(definition.defaultData.customProps)
-            : undefined,
-          inputs: definition.inputs,
-          outputs: definition.outputs,
-          supportsDynamicPorts: definition.supportsDynamicPorts,
-        })),
-        extensions: extensionRegistry.list().map((extension) => ({
-          id: extension.id,
-          name: extension.name,
-          version: extension.version,
-          enabled: enabledSet.has(extension.id),
-          presets: (extension.presets ?? []).map((preset) => ({
-            id: preset.id,
-            name: preset.name,
-            description: preset.description,
-          })),
-          capabilities: extension.agentCapabilities?.describeCapabilities?.(),
-        })),
-        formats: {
-          export: ['flow-json', 'svg', 'png-2d', 'png-3d', 'code'],
-          edgePathStyles: ['bezier', 'straight', 'step', 'smoothstep'],
-          edgeArrowStyles: ['end', 'none', 'start', 'both'],
-          portSides: ['left', 'right', 'top', 'bottom'] satisfies PortSide[],
-          alignModes: ['left', 'center-x', 'right', 'top', 'center-y', 'bottom'],
-        },
-      };
-    },
-
-    getGraphSummary(): AgentGraphSummaryResult {
-      const state = useFlowStore.getState();
-      return {
-        ok: true,
-        documentRevision: state.documentRevision,
-        metadata: cloneValue(state.metadata),
-        viewport: cloneValue(state.viewport),
-        counts: {
-          nodes: state.nodes.length,
-          edges: state.edges.length,
-          stickyNotes: state.stickyNotes.length,
-          groups: state.groups.length,
-          itemNotes: Object.keys(state.itemNotes).length,
-        },
-        nodes: cloneValue(state.nodes),
-        edges: cloneValue(state.edges),
-        stickyNotes: cloneValue(state.stickyNotes),
-        groups: cloneValue(state.groups),
-        itemNotes: cloneValue(state.itemNotes),
-        evaluation: state.evaluation ? cloneValue(state.evaluation) : undefined,
-        codeWorkspace: state.codeWorkspace ? cloneValue(state.codeWorkspace) : undefined,
-      };
-    },
+    getCapabilities,
+    getGraphSummary,
+    lintLayout: lintCurrentLayout,
 
     applyOperations(operations, options) {
       if (!Array.isArray(operations)) {
         return { ok: false, code: 'INVALID_PAYLOAD', error: 'operations 必须是数组' };
       }
+      const failure: { failedIndex?: number } = {};
       const batch = useFlowStore.getState().runAtomicBatch((draft) => {
-        for (const operation of operations) {
-          applySingleOperation(draft, operation);
+        for (let index = 0; index < operations.length; index += 1) {
+          const operation = operations[index];
+          try {
+            applySingleOperation(draft, operation);
+            // Attribute "would create a cycle" to the edge operation that caused it.
+            if (operation.op === 'addEdge' || operation.op === 'updateEdge') {
+              const cycle = detectCycle(draft.nodes, draft.edges);
+              if (cycle) throw new Error(`批处理会创建循环依赖: ${cycle.join(' -> ')}`);
+            }
+          } catch (error) {
+            failure.failedIndex = index;
+            throw error;
+          }
         }
       }, options);
 
@@ -643,14 +987,17 @@ export function createAgentApi(deps: AgentApiDeps = {}): NodeGraphAgentApi {
           ok: false,
           code: batch.code,
           error: batch.error,
+          ...(failure.failedIndex !== undefined ? { failedIndex: failure.failedIndex } : {}),
           documentRevision: useFlowStore.getState().documentRevision,
         };
       }
+      const project = useFlowStore.getState().exportProject();
       return {
         ok: true,
         documentRevision: batch.documentRevision,
         appliedCount: operations.length,
-        project: useFlowStore.getState().exportProject(),
+        project,
+        ...buildLayoutWarnings(project, options?.includeLayoutWarnings),
       };
     },
 
@@ -818,12 +1165,14 @@ export function createAgentApi(deps: AgentApiDeps = {}): NodeGraphAgentApi {
           documentRevision: useFlowStore.getState().documentRevision,
         };
       }
+      const project = useFlowStore.getState().exportProject();
       return {
         ok: true,
         documentRevision: batch.documentRevision,
         createdNodeIds: batch.value!.createdNodeIds,
         createdEdgeIds: batch.value!.createdEdgeIds,
-        project: useFlowStore.getState().exportProject(),
+        project,
+        ...buildLayoutWarnings(project, options?.includeLayoutWarnings),
       };
     },
 

@@ -5,6 +5,8 @@ import path from 'node:path';
 import process from 'node:process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createAgentApi } from '../agent/agentApi';
+import { executeBridgeCommand } from '../agent/browserBridgeClient';
+import type { BridgeCommandPayload } from '../agent/browserBridgeClient';
 import { exportGraphToSvg } from '../agent/svgExporter';
 import {
   createAgentBridgeController,
@@ -852,5 +854,301 @@ describe('AI Agent SDK, SVG exporter, Vite Bridge, and headless CLI', () => {
     expect(edgeCaseSvg).toContain('data-custom-icon="sparkles"');
     expect(edgeCaseSvg).not.toContain('data-custom-icon="constructor"');
     expect(edgeCaseSvg).not.toContain('function Object()');
+  });
++
+  it('serves token-lean compact capabilities with group/extension filters while keeping the full payload intact', () => {
+    const api = createAgentApi();
+    const full = api.getCapabilities();
+    const tableCap = full.nodeTypes.find((item) => item.type === 'core.card.table');
+    expect(Array.isArray(tableCap?.defaultCustomProps?.rows)).toBe(true);
+    expect(full.formats.export).toContain('svg');
+
+    // No-arg and explicit full stay byte-identical to the previous contract.
+    expect(api.getCapabilities({ detail: 'full' })).toEqual(full);
+
+    const compact = api.getCapabilities({ detail: 'compact' });
+    expect(compact.detail).toBe('compact');
+    expect(compact.nodeTypes.map((item) => item.type)).toEqual(full.nodeTypes.map((item) => item.type));
+    expect(compact.nodeTypes.every((item) => item.label.length > 0)).toBe(true);
+
+    // At least 75% smaller than the full capability document.
+    const fullBytes = JSON.stringify(full).length;
+    const compactBytes = JSON.stringify(compact).length;
+    expect(compactBytes).toBeLessThan(fullBytes);
+    expect(compactBytes / fullBytes).toBeLessThanOrEqual(0.25);
+
+    // Payload-heavy fields are gone and ports shrink to id strings.
+    const compactJson = JSON.stringify(compact);
+    expect(compactJson).not.toContain('defaultCustomProps');
+    expect(compactJson).not.toContain('supportsDynamicPorts');
+    expect(compact.nodeTypes.every((item) => !('description' in item) && !('defaultSize' in item))).toBe(true);
+    const ports = compact.nodeTypes.flatMap((item) => [...(item.inputs ?? []), ...(item.outputs ?? [])]);
+    expect(ports.length).toBeGreaterThan(0);
+    expect(ports.every((port) => /^[^@]+(@(left|right|top|bottom))?$/.test(port))).toBe(true);
+
+    // Extension and group filters narrow both node types and extensions.
+    const dlCompact = api.getCapabilities({ detail: 'compact', extension: 'deep-learning' });
+    expect(dlCompact.nodeTypes.length).toBeGreaterThan(0);
+    expect(dlCompact.nodeTypes.every((item) => item.type.startsWith('dl.'))).toBe(true);
+    expect(dlCompact.nodeTypes.length).toBeLessThan(compact.nodeTypes.length);
+    expect(dlCompact.extensions).toHaveLength(1);
+    expect(dlCompact.extensions[0].id).toBe('deep-learning');
+    expect(dlCompact.extensions[0].presets).toContain('preset-resnet-block');
+    useFlowStore.getState().toggleExtension('deep-learning', true);
+    expect(api.getCapabilities({ detail: 'compact', extension: 'deep-learning' }).extensions[0].enabled).toBe(true);
+    useFlowStore.getState().toggleExtension('deep-learning', false);
+    expect(api.getCapabilities({ detail: 'compact', extension: 'deep-learning' }).extensions[0].enabled).toBe(false);
+
+    const convGroup = compact.nodeTypes.find((item) => item.type === 'dl.conv2d')?.group ?? '';
+    expect(convGroup.length).toBeGreaterThan(0);
+    const grouped = api.getCapabilities({ detail: 'compact', group: convGroup });
+    expect(grouped.nodeTypes.length).toBeGreaterThan(0);
+    expect(grouped.nodeTypes.length).toBeLessThan(compact.nodeTypes.length);
+    expect(grouped.nodeTypes.every((item) => item.group === convGroup)).toBe(true);
+
+    // The same filters work on the full payload without losing format metadata.
+    const fullGrouped = api.getCapabilities({ group: convGroup });
+    expect(fullGrouped.nodeTypes.length).toBe(grouped.nodeTypes.length);
+    expect(fullGrouped.nodeTypes.every((item) => item.group === convGroup)).toBe(true);
+    expect(fullGrouped.formats.alignModes.length).toBeGreaterThan(0);
+  });
++
+  it('tiers the graph summary into compact/normal/full, hiding raw payloads and honoring nodeIds', () => {
+    const api = createAgentApi();
+    const safePng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const longCode = `def forward(self, x):\n${'    x = self.conv(x)\n'.repeat(24)}    return x`;
+    const built = api.buildDiagram({
+      name: '分级摘要测试',
+      autoLayout: false,
+      nodes: [
+        { id: 'img_node', type: 'core.card.image', title: '预览', position: { x: 0, y: 0 }, customProps: { src: safePng, alt: 'pic' } },
+        { id: 'code_node', type: 'core.card.code', title: '代码', position: { x: 320, y: 0 }, customProps: { language: 'python', code: longCode } },
+      ],
+      edges: [{ id: 'edge_img_code', source: 'img_node', target: 'code_node', label: '渲染' }],
+      stickyNotes: [{ id: 'sticky_long', x: 0, y: 300, content: '很长的说明'.repeat(200) }],
+      groups: [{ id: 'grp_pair', title: '一对', memberNodeIds: ['img_node', 'code_node'] }],
+    });
+    expect(built.ok).toBe(true);
+    // Layout diagnostics stay off unless explicitly requested.
+    expect('layoutWarnings' in built).toBe(false);
+
+    const compact = api.getGraphSummary({ detail: 'compact' });
+    expect(compact.detail).toBe('compact');
+    expect(compact.counts).toMatchObject({ nodes: 2, edges: 1, stickyNotes: 1, groups: 1 });
+    expect(Object.keys(compact.nodes[0]).sort()).toEqual(['bbox', 'id', 'rotation', 'title', 'type']);
+    expect(compact.nodes[0].bbox.width).toBeGreaterThan(0);
+    expect(compact.edges[0]).toMatchObject({ id: 'edge_img_code', source: 'img_node', target: 'code_node' });
+    const compactJson = JSON.stringify(compact);
+    expect(compactJson).not.toContain('iVBORw0KGgo');
+    expect(compactJson).not.toContain('self.conv');
+    // Sticky bodies are only previewed, never reproduced whole.
+    expect('content' in compact.stickyNotes[0]).toBe(false);
+    expect(api.getGraphSummary().stickyNotes[0].content.length)
+      .toBeGreaterThan(compact.stickyNotes[0].preview.length * 2);
+    expect(compact.stickyNotes[0].preview.length).toBeLessThanOrEqual(81);
+    expect(compact.itemNoteIds).toEqual([]);
+
+    const normal = api.getGraphSummary({ detail: 'normal' });
+    expect(normal.detail).toBe('normal');
+    const imgNode = normal.nodes.find((item) => item.id === 'img_node');
+    expect(String(imgNode?.customProps.src)).toContain('[base64 omitted:');
+    const codeNode = normal.nodes.find((item) => item.id === 'code_node');
+    const sanitizedCode = String(codeNode?.customProps.code);
+    expect(sanitizedCode.length).toBeLessThan(longCode.length);
+    expect(sanitizedCode).toContain('chars]');
+    expect(Array.isArray(codeNode?.inputs)).toBe(true);
+    expect(normal.stickyNotes[0].truncated).toBe(true);
+    expect(normal.stickyNotes[0].contentLength).toBeGreaterThan(normal.stickyNotes[0].content.length);
+    expect(Array.isArray(normal.evaluationErrors)).toBe(true);
+
+    // Full keeps the previous shape and can be scoped to specific nodes.
+    const fullAll = api.getGraphSummary();
+    expect(fullAll.nodes).toHaveLength(2);
+    expect(fullAll.counts).toEqual(compact.counts);
+    expect(api.getGraphSummary({ detail: 'full' }).nodes).toHaveLength(2);
+    const scoped = api.getGraphSummary({ detail: 'full', nodeIds: ['edge_img_code', 'img_node'] });
+    expect(scoped.nodes.map((item) => item.id)).toEqual(['img_node']);
+    expect(scoped.edges.map((item) => item.id)).toEqual(['edge_img_code']);
+    expect(scoped.counts).toEqual({ nodes: 2, edges: 1, stickyNotes: 1, groups: 1, itemNotes: 0 });
+    const scopedCompact = api.getGraphSummary({ detail: 'compact', nodeIds: ['code_node'] });
+    expect(scopedCompact.nodes.map((item) => item.id)).toEqual(['code_node']);
+    expect(scopedCompact.counts.nodes).toBe(2);
+    expect(scopedCompact.edges).toHaveLength(1);
+  });
+
+  it('returns failedIndex with full rollback and only attaches layout warnings on request', () => {
+    const api = createAgentApi();
+    const built = api.buildDiagram({
+      name: '失败回滚',
+      autoLayout: false,
+      nodes: [
+        { id: 'a_node', type: 'core.shape.rect', title: 'A', position: { x: 0, y: 0 } },
+        { id: 'b_node', type: 'core.shape.rect', title: 'B', position: { x: 400, y: 0 } },
+      ],
+      edges: [{ id: 'edge_ab', source: 'a_node', target: 'b_node' }],
+    });
+    expect(built.ok).toBe(true);
+    const rev = api.getGraphSummary().documentRevision;
+
+    // The second operation fails, so the whole batch rolls back and reports its index.
+    const missingTarget = api.applyOperations([
+      { op: 'updateNodeData', id: 'a_node', patch: { title: '重命名' } },
+      { op: 'addEdge', edge: { id: 'edge_bad', source: 'a_node', target: 'ghost_node' } },
+    ]);
+    expect(missingTarget).toMatchObject({ ok: false, code: 'VALIDATION_ERROR', failedIndex: 1 });
+    expect(api.getGraphSummary().documentRevision).toBe(rev);
+    expect(useFlowStore.getState().nodes.find((node) => node.id === 'a_node')?.data.title).toBe('A');
+
+    // A cycle introduced by an edge operation is attributed to that operation.
+    const cycle = api.applyOperations([
+      { op: 'addEdge', edge: { id: 'edge_cycle', source: 'b_node', target: 'a_node' } },
+    ]);
+    expect(cycle).toMatchObject({ ok: false, code: 'VALIDATION_ERROR', failedIndex: 0 });
+    expect(cycle).toMatchObject({ error: expect.stringContaining('循环依赖') });
+    expect(api.getGraphSummary().documentRevision).toBe(rev);
+
+    // Plain writes never pay for linting.
+    const plain = api.applyOperations([{ op: 'setItemRotation', kind: 'node', id: 'a_node', rotation: 0 }]);
+    if (!plain.ok) throw new Error(plain.error);
+    expect('layoutWarnings' in plain).toBe(false);
+    expect('layoutLint' in plain).toBe(false);
+
+    const linted = api.applyOperations([{ op: 'setItemRotation', kind: 'node', id: 'a_node', rotation: 0 }], { includeLayoutWarnings: true });
+    if (!linted.ok) throw new Error(linted.error);
+    expect(Array.isArray(linted.layoutWarnings)).toBe(true);
+    expect(linted.layoutLint?.issueCount).toBe(linted.layoutWarnings?.length ?? -1);
+    expect(typeof linted.layoutLint?.countsByCode).toBe('object');
+
+    const overlapped = api.buildDiagram({
+      name: '故意重叠',
+      autoLayout: false,
+      nodes: [
+        { id: 'overlap_a', type: 'core.shape.rect', title: 'X', position: { x: 0, y: 0 }, width: 180, height: 110 },
+        { id: 'overlap_b', type: 'core.shape.rect', title: 'Y', position: { x: 20, y: 20 }, width: 180, height: 110 },
+      ],
+    }, { includeLayoutWarnings: true });
+    if (!overlapped.ok) throw new Error(overlapped.error);
+    expect(overlapped.layoutWarnings?.some((issue) => issue.code === 'NODE_OVERLAP')).toBe(true);
+
+    const lintResult = api.lintLayout();
+    expect(lintResult.ok).toBe(true);
+    expect(lintResult.report.issueCount).toBe(lintResult.report.issues.length);
+    expect(lintResult.documentRevision).toBe(api.getGraphSummary().documentRevision);
+  });
+
+  it('routes GET /api/agent/lint and forwards detail/group/extension/nodeIds/includeLayoutWarnings end to end', async () => {
+    const api = createAgentApi();
+    const built = api.buildDiagram({
+      name: 'Bridge 透传',
+      autoLayout: false,
+      nodes: [
+        { id: 'n_a', type: 'core.shape.rect', title: 'A', position: { x: 0, y: 0 } },
+        { id: 'n_b', type: 'core.shape.rect', title: 'B', position: { x: 400, y: 0 } },
+      ],
+      edges: [{ id: 'e_ab', source: 'n_a', target: 'n_b' }],
+    });
+    expect(built.ok).toBe(true);
+
+    const bridge = await startTestBridgeServer();
+    const authHeaders = { 'X-Agent-Token': bridge.token };
+    try {
+      await httpJson(`${bridge.baseUrl}/api/agent/_bridge/register`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: { sessionId: 'tab-passthrough', projectId: 'p', projectName: 'Passthrough', documentRevision: api.getGraphSummary().documentRevision },
+      });
+
+      // Stands in for the browser tab: pulls one queued command and runs it through the real client.
+      const runQueuedCommand = async () => {
+        const polled = await httpJson(`${bridge.baseUrl}/api/agent/_bridge/poll?sessionId=tab-passthrough`, { headers: authHeaders });
+        const commands = polled.json.commands as BridgeCommandPayload[];
+        expect(commands).toHaveLength(1);
+        const command = commands[0];
+        const outcome = await executeBridgeCommand(api, command);
+        await httpJson(`${bridge.baseUrl}/api/agent/_bridge/result`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: { sessionId: 'tab-passthrough', commandId: command.commandId, status: outcome.status, response: outcome.response },
+        });
+        return { command, outcome };
+      };
+
+      // capabilities: detail + extension reach the tab and come back compact.
+      const capsPending = httpJson(`${bridge.baseUrl}/api/agent/capabilities?sessionId=tab-passthrough&detail=compact&extension=deep-learning`, { headers: authHeaders });
+      const capsRun = await runQueuedCommand();
+      expect(capsRun.command.kind).toBe('capabilities');
+      expect(capsRun.command.payload).toMatchObject({ detail: 'compact', extension: 'deep-learning' });
+      const capsRes = await capsPending;
+      expect(capsRes.status).toBe(200);
+      expect(capsRes.json).toMatchObject({ ok: true, detail: 'compact' });
+      expect((capsRes.json.nodeTypes as Array<{ type: string }>).every((item) => item.type.startsWith('dl.'))).toBe(true);
+
+      // state: detail + nodeIds reach the tab while counts stay whole-graph.
+      const statePending = httpJson(`${bridge.baseUrl}/api/agent/state?sessionId=tab-passthrough&detail=compact&nodeIds=n_a,n_b,n_a`, { headers: authHeaders });
+      const stateRun = await runQueuedCommand();
+      expect(stateRun.command.kind).toBe('state');
+      expect(stateRun.command.payload).toMatchObject({ detail: 'compact', nodeIds: ['n_a', 'n_b'] });
+      const stateRes = await statePending;
+      expect(stateRes.json).toMatchObject({ ok: true, detail: 'compact' });
+      expect(stateRes.json.counts).toMatchObject({ nodes: 2, edges: 1 });
+
+      // lint: new read-only route, same auth/session/dedupe plumbing.
+      const lintPending = httpJson(`${bridge.baseUrl}/api/agent/lint?sessionId=tab-passthrough`, { headers: authHeaders });
+      const lintRun = await runQueuedCommand();
+      expect(lintRun.command.kind).toBe('lint');
+      const lintRes = await lintPending;
+      expect(lintRes.status).toBe(200);
+      expect(lintRes.json.ok).toBe(true);
+      expect((lintRes.json.report as { issueCount: number }).issueCount).toBeTypeOf('number');
+
+      // operations: includeLayoutWarnings travels to the tab and the lint payload comes back.
+      const opsPending = httpJson(`${bridge.baseUrl}/api/agent/operations`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: { sessionId: 'tab-passthrough', includeLayoutWarnings: true, operations: [{ op: 'setMetadata', patch: { name: 'Bridge 改名' } }] },
+      });
+      const opsRun = await runQueuedCommand();
+      expect(opsRun.command.payload).toMatchObject({ includeLayoutWarnings: true });
+      const opsRes = await opsPending;
+      expect(opsRes.status).toBe(200);
+      expect(opsRes.json.ok).toBe(true);
+      expect(Array.isArray(opsRes.json.layoutWarnings)).toBe(true);
+
+      // diagram: the same flag works for declarative builds.
+      const diagramPending = httpJson(`${bridge.baseUrl}/api/agent/diagram`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: { sessionId: 'tab-passthrough', includeLayoutWarnings: true, spec: { autoLayout: false, nodes: [{ id: 'n_c', type: 'core.shape.rect', title: 'C', position: { x: 0, y: 0 } }, { id: 'n_d', type: 'core.shape.rect', title: 'D', position: { x: 10, y: 10 } }] } },
+      });
+      const diagramRun = await runQueuedCommand();
+      expect(diagramRun.command.payload).toMatchObject({ includeLayoutWarnings: true });
+      const diagramRes = await diagramPending;
+      expect(diagramRes.status).toBe(200);
+      expect(diagramRes.json.ok).toBe(true);
+      expect((diagramRes.json.layoutWarnings as Array<{ code: string }>).some((issue) => issue.code === 'NODE_OVERLAP')).toBe(true);
+
+      // A reused requestId keeps its dedupe identity per filter set, not per path.
+      const dedupeFirst = httpJson(`${bridge.baseUrl}/api/agent/state?sessionId=tab-passthrough&detail=compact&requestId=req-filter-1`, { headers: authHeaders });
+      await runQueuedCommand();
+      const dedupeFirstRes = await dedupeFirst;
+      expect(dedupeFirstRes.json).toMatchObject({ detail: 'compact', requestId: 'req-filter-1' });
+      const dedupeSecond = httpJson(`${bridge.baseUrl}/api/agent/state?sessionId=tab-passthrough&detail=normal&requestId=req-filter-1`, { headers: authHeaders });
+      const dedupeSecondRun = await runQueuedCommand();
+      expect(dedupeSecondRun.command.payload).toMatchObject({ detail: 'normal' });
+      const dedupeSecondRes = await dedupeSecond;
+      expect(dedupeSecondRes.json).toMatchObject({ detail: 'normal', requestId: 'req-filter-1' });
+
+      // Invalid detail values are rejected before anything is dispatched.
+      const badDetail = await httpJson(`${bridge.baseUrl}/api/agent/capabilities?sessionId=tab-passthrough&detail=verbose`, { headers: authHeaders });
+      expect(badDetail.status).toBe(400);
+      expect(badDetail.json.code).toBe('INVALID_PAYLOAD');
+
+      // lint stays read-only over GET.
+      const lintPost = await httpJson(`${bridge.baseUrl}/api/agent/lint`, { method: 'POST', headers: authHeaders, body: {} });
+      expect(lintPost.status).toBe(405);
+      expect(lintPost.json.code).toBe('METHOD_NOT_ALLOWED');
+    } finally {
+      await bridge.close();
+    }
   });
 });
