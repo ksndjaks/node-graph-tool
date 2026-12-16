@@ -1151,4 +1151,233 @@ describe('AI Agent SDK, SVG exporter, Vite Bridge, and headless CLI', () => {
       await bridge.close();
     }
   });
+
+  it('scores deterministically, validates weights, and applies auto-fix as one undo step', () => {
+    const api = createAgentApi();
+    const built = api.buildDiagram({
+      name: '评分与修复',
+      autoLayout: false,
+      nodes: [
+        { id: 'ov_a', type: 'core.shape.rect', title: 'A', position: { x: 80, y: 80 } },
+        { id: 'ov_b', type: 'core.shape.rect', title: 'B', position: { x: 140, y: 120 } },
+      ],
+    });
+    expect(built.ok).toBe(true);
+
+    const scored = api.scoreLayout();
+    expect(scored.ok).toBe(true);
+    if (!scored.ok) return;
+    expect(scored.score.rulesVersion).toBe('1.0.0');
+    expect(scored.score.score).toBeGreaterThanOrEqual(0);
+    expect(scored.score.score).toBeLessThanOrEqual(100);
+    expect(scored.score.penalties.some((entry) => entry.metric === 'overlaps' && entry.points > 0)).toBe(true);
+    // Determinism: same document and options must yield an identical score object.
+    const rescoredTwice = api.scoreLayout();
+    expect(rescoredTwice.ok && rescoredTwice.score).toEqual(scored.score);
+    // Illegal weights surface as VALIDATION_ERROR rather than a thrown exception.
+    const invalidWeights = api.scoreLayout({ weights: { overlaps: -1 } });
+    expect(invalidWeights).toMatchObject({ ok: false, code: 'VALIDATION_ERROR' });
+
+    const revisionBefore = api.getGraphSummary().documentRevision;
+    const undoBefore = useFlowStore.getState().undoStack.length;
+    const positionsBefore = JSON.stringify(useFlowStore.getState().nodes.map((node) => node.position));
+
+    const preview = api.autoFixLayout({ dryRun: true });
+    expect(preview.ok).toBe(true);
+    if (!preview.ok) return;
+    expect(preview.dryRun).toBe(true);
+    expect(preview.applied).toBe(false);
+    expect(preview.changed).toBe(true);
+    expect(preview.plan.operations.length).toBeGreaterThan(0);
+    // A dry run must not touch the document, the revision or the undo stack.
+    expect(api.getGraphSummary().documentRevision).toBe(revisionBefore);
+    expect(useFlowStore.getState().undoStack.length).toBe(undoBefore);
+    expect(JSON.stringify(useFlowStore.getState().nodes.map((node) => node.position))).toBe(positionsBefore);
+
+    const applied = api.autoFixLayout({ dryRun: false });
+    expect(applied.ok).toBe(true);
+    if (!applied.ok) return;
+    expect(applied.applied).toBe(true);
+    expect(applied.documentRevision).toBe(revisionBefore + 1);
+    expect(useFlowStore.getState().undoStack.length).toBe(undoBefore + 1);
+    // Replaying the planned operations must land on exactly the planned score.
+    const rescored = api.scoreLayout({ profile: applied.plan.afterScore.profile });
+    expect(rescored.ok && rescored.score.score).toBe(applied.plan.afterScore.score);
+
+    // A second pass converges: no accepted operation, so no revision bump and no undo entry.
+    const secondPass = api.autoFixLayout({ dryRun: false });
+    expect(secondPass.ok).toBe(true);
+    if (!secondPass.ok) return;
+    expect(secondPass.changed).toBe(false);
+    expect(secondPass.documentRevision).toBe(applied.documentRevision);
+    expect(useFlowStore.getState().undoStack.length).toBe(undoBefore + 1);
+
+    // One undo restores every node the repair moved.
+    useFlowStore.getState().undo();
+    expect(JSON.stringify(useFlowStore.getState().nodes.map((node) => node.position))).toBe(positionsBefore);
+  });
+
+  it('loads core presets behind an expectedRevision guard and lists them in capabilities', () => {
+    const api = createAgentApi();
+    const compact = api.getCapabilities({ detail: 'compact' });
+    expect(Array.isArray(compact.corePresets)).toBe(true);
+    expect((compact.corePresets as string[]).length).toBeGreaterThanOrEqual(7);
+    const full = api.getCapabilities({ detail: 'full' });
+    expect(full.corePresets[0]).toMatchObject({ id: expect.any(String), name: expect.any(String) });
+    // Extension-scoped queries never advertise the core templates.
+    expect(api.getCapabilities({ detail: 'compact', extension: 'deep-learning' }).corePresets).toEqual([]);
+
+    const presetId = (compact.corePresets as string[])[0];
+    const revisionBefore = api.getGraphSummary().documentRevision;
+    const loaded = api.loadPreset(presetId, { expectedRevision: revisionBefore });
+    expect(loaded.ok).toBe(true);
+    if (!loaded.ok) return;
+    expect(loaded.source).toBe('core');
+    expect(api.getGraphSummary().counts.nodes).toBeGreaterThan(0);
+
+    // A stale request must never overwrite the newer canvas.
+    const stale = api.loadPreset(presetId, { expectedRevision: revisionBefore });
+    expect(stale).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(api.loadPreset('preset-does-not-exist')).toMatchObject({ ok: false, code: 'VALIDATION_ERROR' });
+  });
+
+  it('forwards score/auto-fix/preset over the Bridge with per-config dedupe and revision guards', async () => {
+    const api = createAgentApi();
+    const built = api.buildDiagram({
+      name: 'Bridge 评分与修复',
+      autoLayout: false,
+      nodes: [
+        { id: 'ov_a', type: 'core.shape.rect', title: 'A', position: { x: 80, y: 80 } },
+        { id: 'ov_b', type: 'core.shape.rect', title: 'B', position: { x: 140, y: 120 } },
+      ],
+    });
+    expect(built.ok).toBe(true);
+
+    const bridge = await startTestBridgeServer();
+    const authHeaders = { 'X-Agent-Token': bridge.token };
+    try {
+      await httpJson(`${bridge.baseUrl}/api/agent/_bridge/register`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: {
+          sessionId: 'tab-score',
+          projectId: 'p',
+          projectName: 'Score',
+          documentRevision: api.getGraphSummary().documentRevision,
+        },
+      });
+
+      const runQueuedCommand = async () => {
+        const polled = await httpJson(`${bridge.baseUrl}/api/agent/_bridge/poll?sessionId=tab-score`, { headers: authHeaders });
+        const commands = polled.json.commands as BridgeCommandPayload[];
+        expect(commands).toHaveLength(1);
+        const command = commands[0];
+        const outcome = await executeBridgeCommand(api, command);
+        await httpJson(`${bridge.baseUrl}/api/agent/_bridge/result`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: { sessionId: 'tab-score', commandId: command.commandId, status: outcome.status, response: outcome.response },
+        });
+        return { command, outcome };
+      };
+
+      // score: profile and weights reach the tab as query params.
+      const scorePending = httpJson(
+        `${bridge.baseUrl}/api/agent/score?sessionId=tab-score&profile=architecture&weights=${encodeURIComponent('{"overlap":2}')}&requestId=req-score-1`,
+        { headers: authHeaders },
+      );
+      const scoreRun = await runQueuedCommand();
+      expect(scoreRun.command.kind).toBe('score');
+      expect(scoreRun.command.payload).toMatchObject({ profile: 'architecture', weights: { overlap: 2 } });
+      const scoreRes = await scorePending;
+      expect(scoreRes.status).toBe(200);
+      expect((scoreRes.json.score as { profile: string }).profile).toBe('architecture');
+
+      // Same requestId, different profile: the dedupe identity must include the config.
+      const otherPending = httpJson(
+        `${bridge.baseUrl}/api/agent/score?sessionId=tab-score&profile=flowchart&requestId=req-score-1`,
+        { headers: authHeaders },
+      );
+      const otherRun = await runQueuedCommand();
+      expect(otherRun.command.payload).toMatchObject({ profile: 'flowchart' });
+      const otherRes = await otherPending;
+      expect((otherRes.json.score as { profile: string }).profile).toBe('flowchart');
+
+      // The identical request replays the cached answer instead of dispatching a second command.
+      const replay = await httpJson(
+        `${bridge.baseUrl}/api/agent/score?sessionId=tab-score&profile=flowchart&requestId=req-score-1`,
+        { headers: authHeaders },
+      );
+      expect(replay.json).toEqual(otherRes.json);
+
+      // auto-fix dry run: preview only, revision untouched.
+      const revisionBefore = api.getGraphSummary().documentRevision;
+      const dryPending = httpJson(`${bridge.baseUrl}/api/agent/auto-fix`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: { sessionId: 'tab-score', dryRun: true, maxIterations: 3 },
+      });
+      const dryRun = await runQueuedCommand();
+      expect(dryRun.command.kind).toBe('auto-fix');
+      expect(dryRun.command.payload).toMatchObject({ dryRun: true, maxIterations: 3 });
+      const dryRes = await dryPending;
+      expect(dryRes.status).toBe(200);
+      expect(dryRes.json).toMatchObject({ ok: true, dryRun: true, applied: false, changed: true });
+      expect(api.getGraphSummary().documentRevision).toBe(revisionBefore);
+
+      // auto-fix apply: one atomic batch, so exactly one undo entry.
+      const undoBefore = useFlowStore.getState().undoStack.length;
+      const positionsBefore = JSON.stringify(useFlowStore.getState().nodes.map((node) => node.position));
+      const applyPending = httpJson(`${bridge.baseUrl}/api/agent/auto-fix`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: {
+          sessionId: 'tab-score',
+          dryRun: false,
+          expectedRevision: revisionBefore,
+          allowResize: false,
+          allowPortReorientation: false,
+        },
+      });
+      const applyRun = await runQueuedCommand();
+      expect(applyRun.command.payload).toMatchObject({
+        dryRun: false,
+        expectedRevision: revisionBefore,
+        allowResize: false,
+        allowPortReorientation: false,
+      });
+      const applyRes = await applyPending;
+      expect(applyRes.status).toBe(200);
+      expect(applyRes.json).toMatchObject({ ok: true, applied: true });
+      expect(useFlowStore.getState().undoStack.length).toBe(undoBefore + 1);
+      useFlowStore.getState().undo();
+      expect(JSON.stringify(useFlowStore.getState().nodes.map((node) => node.position))).toBe(positionsBefore);
+
+      // preset: a stale expectedRevision is rejected, the current one loads the core template.
+      const currentRevision = api.getGraphSummary().documentRevision;
+      const presetId = (api.getCapabilities({ detail: 'compact' }).corePresets as string[])[0];
+      const stalePending = httpJson(`${bridge.baseUrl}/api/agent/preset`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: { sessionId: 'tab-score', presetId, expectedRevision: 1 },
+      });
+      const staleRun = await runQueuedCommand();
+      expect(staleRun.command.payload).toMatchObject({ presetId, expectedRevision: 1 });
+      const staleRes = await stalePending;
+      expect(staleRes.status).toBe(409);
+      expect(staleRes.json.code).toBe('REVISION_CONFLICT');
+
+      const freshPending = httpJson(`${bridge.baseUrl}/api/agent/preset`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: { sessionId: 'tab-score', presetId, expectedRevision: currentRevision },
+      });
+      await runQueuedCommand();
+      const freshRes = await freshPending;
+      expect(freshRes.status).toBe(200);
+      expect(freshRes.json).toMatchObject({ ok: true, presetId, source: 'core' });
+    } finally {
+      await bridge.close();
+    }
+  });
 });

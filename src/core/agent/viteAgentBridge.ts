@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import type { Plugin, ViteDevServer } from 'vite';
+import { LAYOUT_SCORE_PROFILES } from './layoutScore';
 
 export interface BridgeRequest {
   url?: string;
@@ -51,7 +52,16 @@ export interface BridgeSessionInfo {
 
 export interface BridgeCommand {
   commandId: string;
-  kind: 'capabilities' | 'state' | 'lint' | 'operations' | 'diagram' | 'preset' | 'export';
+  kind:
+    | 'capabilities'
+    | 'state'
+    | 'lint'
+    | 'score'
+    | 'operations'
+    | 'diagram'
+    | 'preset'
+    | 'auto-fix'
+    | 'export';
   payload: Record<string, unknown>;
 }
 
@@ -93,7 +103,7 @@ const DEFAULT_POLL_TIMEOUT_MS = 20_000;
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 
-type BridgeReadCommandKind = 'capabilities' | 'state' | 'lint';
+type BridgeReadCommandKind = 'capabilities' | 'state' | 'lint' | 'score';
 
 const READ_DETAIL_VALUES: Record<'capabilities' | 'state', readonly string[]> = {
   capabilities: ['compact', 'full'],
@@ -109,7 +119,7 @@ function readQueryPayload(
   searchParams: URLSearchParams,
 ): { ok: true; payload: Record<string, unknown> } | { ok: false; error: string } {
   const payload: Record<string, unknown> = {};
-  if (kind !== 'lint') {
+  if (kind !== 'lint' && kind !== 'score') {
     const detail = searchParams.get('detail')?.trim() ?? '';
     if (detail) {
       const allowed = READ_DETAIL_VALUES[kind];
@@ -128,6 +138,30 @@ function readQueryPayload(
     .map((value) => value.trim())
     .filter((value) => value.length > 0))];
   if (nodeIds.length > 0) payload.nodeIds = nodeIds;
+  if (kind === 'score') {
+    // Scoring config is part of the dedupe identity: `profile` and `weights` must travel
+    // as query parameters (the GET cache key keeps them), never as body fields.
+    const profile = searchParams.get('profile')?.trim() ?? '';
+    if (profile) {
+      if (!(LAYOUT_SCORE_PROFILES as string[]).includes(profile)) {
+        return { ok: false, error: `profile 必须是 ${LAYOUT_SCORE_PROFILES.join(' / ')} 之一` };
+      }
+      payload.profile = profile;
+    }
+    const weights = searchParams.get('weights')?.trim() ?? '';
+    if (weights) {
+      let parsedWeights: unknown;
+      try {
+        parsedWeights = JSON.parse(weights);
+      } catch {
+        return { ok: false, error: 'weights 必须是 JSON 对象字符串' };
+      }
+      if (typeof parsedWeights !== 'object' || parsedWeights === null || Array.isArray(parsedWeights)) {
+        return { ok: false, error: 'weights 必须是 JSON 对象字符串' };
+      }
+      payload.weights = parsedWeights;
+    }
+  }
   return { ok: true, payload };
 }
 
@@ -617,6 +651,7 @@ export function createAgentBridgeController(options: AgentBridgeOptions = {}) {
       pathname === '/api/agent/capabilities'
       || pathname === '/api/agent/state'
       || pathname === '/api/agent/lint'
+      || pathname === '/api/agent/score'
     ) {
       if (method !== 'GET') {
         sendJson(res, 405, errorBody('METHOD_NOT_ALLOWED', `${pathname} 仅支持 GET 请求`));
@@ -629,7 +664,9 @@ export function createAgentBridgeController(options: AgentBridgeOptions = {}) {
         ? 'capabilities'
         : pathname === '/api/agent/state'
           ? 'state'
-          : 'lint';
+          : pathname === '/api/agent/score'
+            ? 'score'
+            : 'lint';
       const queryPayload = readQueryPayload(kind, parsedUrl.searchParams);
       if (!queryPayload.ok) {
         sendJson(res, 400, errorBody('INVALID_PAYLOAD', queryPayload.error));
@@ -663,6 +700,7 @@ export function createAgentBridgeController(options: AgentBridgeOptions = {}) {
       pathname === '/api/agent/operations'
       || pathname === '/api/agent/diagram'
       || pathname === '/api/agent/preset'
+      || pathname === '/api/agent/auto-fix'
       || pathname === '/api/agent/export'
     ) {
       if (method !== 'POST') {
@@ -688,6 +726,7 @@ export function createAgentBridgeController(options: AgentBridgeOptions = {}) {
         '/api/agent/operations': 'operations',
         '/api/agent/diagram': 'diagram',
         '/api/agent/preset': 'preset',
+        '/api/agent/auto-fix': 'auto-fix',
         '/api/agent/export': 'export',
       } as const;
       const kind = kindMap[pathname as keyof typeof kindMap];
@@ -702,6 +741,46 @@ export function createAgentBridgeController(options: AgentBridgeOptions = {}) {
       }
       if (kind === 'preset' && (typeof body.presetId !== 'string' || body.presetId.trim().length === 0)) {
         sendJson(res, 400, errorBody('INVALID_PAYLOAD', 'preset 接口需要提供非空字符串 presetId'));
+        return;
+      }
+      if (kind === 'auto-fix') {
+        if (body.dryRun !== undefined && typeof body.dryRun !== 'boolean') {
+          sendJson(res, 400, errorBody('INVALID_PAYLOAD', 'auto-fix.dryRun 必须是布尔值'));
+          return;
+        }
+        const maxIterations = body.maxIterations;
+        if (
+          maxIterations !== undefined
+          && (typeof maxIterations !== 'number' || !Number.isInteger(maxIterations) || maxIterations < 1)
+        ) {
+          sendJson(res, 400, errorBody('INVALID_PAYLOAD', 'auto-fix.maxIterations 必须是 >= 1 的整数'));
+          return;
+        }
+        for (const key of ['allowResize', 'allowPortReorientation', 'allowGroupExpansion'] as const) {
+          if (body[key] !== undefined && typeof body[key] !== 'boolean') {
+            sendJson(res, 400, errorBody('INVALID_PAYLOAD', `auto-fix.${key} 必须是布尔值`));
+            return;
+          }
+        }
+        for (const key of ['lockedNodeIds', 'lockedGroupIds'] as const) {
+          const value = body[key];
+          if (
+            value !== undefined
+            && (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string'))
+          ) {
+            sendJson(res, 400, errorBody('INVALID_PAYLOAD', `auto-fix.${key} 必须是字符串数组`));
+            return;
+          }
+        }
+      }
+      const expectedRevision = body.expectedRevision;
+      if (
+        expectedRevision !== undefined
+        && (typeof expectedRevision !== 'number'
+          || !Number.isInteger(expectedRevision)
+          || expectedRevision < 0)
+      ) {
+        sendJson(res, 400, errorBody('INVALID_PAYLOAD', 'expectedRevision 必须是非负整数'));
         return;
       }
       if (kind === 'export') {

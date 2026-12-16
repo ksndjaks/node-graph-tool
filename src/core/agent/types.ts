@@ -18,7 +18,9 @@ import type {
 } from '../types/graph';
 import type { CodeWorkspace, FlowProjectFile, ProjectMetadata } from '../types/project';
 import type { AlignMode, AutoLayoutOptions, BatchErrorCode } from '../types/store';
+import type { AutoFixLayoutOptions, AutoFixLayoutPlan } from './autoFixLayout';
 import type { LayoutLintIssue, LayoutLintOptions, LayoutLintReport } from './layoutLinter';
+import type { LayoutQualityScore, LayoutScoreOptions, LayoutScoreProfile } from './layoutScore';
 
 export type AgentErrorCode =
   | BatchErrorCode
@@ -147,6 +149,30 @@ export type AgentActionResult<T> =
       failedIndex?: number;
     };
 
+/** Options for `loadPreset`: both core templates and extension presets are accepted. */
+export interface AgentLoadPresetOptions {
+  /** Reject the load when the document moved on since the caller last looked. */
+  expectedRevision?: number;
+}
+
+/** Options for `autoFixLayout`; `dryRun` defaults to `true` at the MCP layer. */
+export interface AgentAutoFixOptions extends AutoFixLayoutOptions {
+  dryRun?: boolean;
+  expectedRevision?: number;
+}
+
+/**
+ * Auto-fix outcome. `plan` is the full preview (scores, lints, operations, skipped
+ * reasons); `project` is only present when the change was actually committed.
+ */
+export interface AgentAutoFixResult {
+  dryRun: boolean;
+  changed: boolean;
+  applied: boolean;
+  plan: AutoFixLayoutPlan;
+  project?: FlowProjectFile;
+}
+
 export interface AgentMutationOptions {
   expectedRevision?: number;
   /**
@@ -167,6 +193,15 @@ export interface AgentLayoutLintResult {
   ok: true;
   documentRevision: number;
   report: LayoutLintReport;
+}
+
+/** Core technical template as advertised by `get_capabilities`. */
+export interface AgentCorePresetSummary {
+  id: string;
+  name: string;
+  description?: string;
+  category?: string;
+  recommendedProfile?: LayoutScoreProfile;
 }
 
 export interface AgentCapabilitiesResult {
@@ -193,6 +228,12 @@ export interface AgentCapabilitiesResult {
     presets: Array<{ id: string; name: string; description?: string }>;
     capabilities?: Record<string, unknown>;
   }>;
+  /**
+   * Core technical templates, kept separate from extension presets so an agent can
+   * discover a template and build straight from it (`build_diagram({ presetId })`).
+   * Empty when the query is filtered to one extension.
+   */
+  corePresets: AgentCorePresetSummary[];
   formats: {
     export: Array<'flow-json' | 'svg' | 'png-2d' | 'png-3d' | 'code'>;
     edgePathStyles: EdgePathStyle[];
@@ -246,6 +287,8 @@ export interface AgentCompactCapabilitiesResult {
   detail: 'compact';
   nodeTypes: AgentCompactNodeTypeCapability[];
   extensions: AgentCompactExtensionCapability[];
+  /** Core technical template ids only. */
+  corePresets: string[];
 }
 
 export interface AgentGraphCounts {
@@ -472,6 +515,10 @@ export interface NodeGraphAgentApi {
   getGraphSummary(options?: AgentFullGraphSummaryOptions): AgentGraphSummaryResult;
   /** Pure layout diagnostics for the current document; never mutates the project. */
   lintLayout(options?: LayoutLintOptions): AgentLayoutLintResult;
+  /** Deterministic drawing-quality score; never mutates the project. */
+  scoreLayout(options?: LayoutScoreOptions): AgentActionResult<{ score: LayoutQualityScore }>;
+  /** Plans (and optionally applies) layout repairs; `dryRun` leaves the document untouched. */
+  autoFixLayout(options?: AgentAutoFixOptions): AgentActionResult<AgentAutoFixResult>;
   buildDiagram: (
     spec: DiagramSpec,
     options?: AgentMutationOptions,
@@ -480,7 +527,10 @@ export interface NodeGraphAgentApi {
     operations: AgentOperation[],
     options?: AgentMutationOptions,
   ) => AgentActionResult<{ appliedCount: number; project: FlowProjectFile } & AgentLayoutWarningPayload>;
-  loadPreset: (presetId: string) => AgentActionResult<{ presetId: string; project: FlowProjectFile }>;
+  loadPreset: (
+    presetId: string,
+    options?: AgentLoadPresetOptions,
+  ) => AgentActionResult<{ presetId: string; project: FlowProjectFile; source: 'core' | 'extension' }>;
   importProject: (project: FlowProjectFile | string) => AgentActionResult<{ project: FlowProjectFile }>;
   exportFlowJson: () => { ok: true; documentRevision: number; project: FlowProjectFile; json: string };
   exportSvg: () => { ok: true; documentRevision: number; svg: string };

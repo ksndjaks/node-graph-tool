@@ -16,7 +16,7 @@ import { createAgentApi } from '../agent/agentApi';
 import { findCjkFontFiles, sanitizeSvgResources } from '../agent/pngExporter';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
-const CLI_PATH = path.join(ROOT, 'scripts/agent-cli.ts');
+const CLI_PATH = path.join(ROOT, 'scripts/bin-cli.ts');
 
 const TINY_PNG_BASE64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
@@ -549,13 +549,16 @@ describe('V2.3 headless CLI closed loop', () => {
     expect(agentIndex).not.toMatch(/pngExporter|resvg/i);
 
     const sourceFiles: string[] = [];
-    collectSourceFiles(path.join(ROOT, 'src'), sourceFiles);
+    const srcRoot = path.join(ROOT, 'src');
+    collectSourceFiles(srcRoot, sourceFiles);
     const testsDir = `${path.sep}__tests__${path.sep}`;
     const offenders: string[] = [];
     for (const file of sourceFiles) {
       if (file.endsWith(`${path.sep}pngExporter.ts`)) continue;
       if (file.endsWith('.d.ts')) continue;
       if (file.includes(testsDir)) continue;
+      // src/mcp 是 Node 专用 MCP 入口，允许使用 pngExporter；浏览器入口不得引用它。
+      if (path.relative(srcRoot, file).startsWith(`mcp${path.sep}`)) continue;
       const content = fs.readFileSync(file, 'utf8');
       if (/from\s+['"][^'"]*pngExporter['"]/.test(content)) offenders.push(file);
       if (/import\s*\(\s*['"][^'"]*pngExporter['"]/.test(content)) offenders.push(file);
@@ -563,6 +566,11 @@ describe('V2.3 headless CLI closed loop', () => {
       if (/import\s*\(\s*['"]@resvg\/resvg-js['"]/.test(content)) offenders.push(file);
     }
     expect(offenders).toEqual([]);
+
+    for (const entry of ['src/main.tsx', 'src/App.tsx']) {
+      const content = fs.readFileSync(path.join(ROOT, entry), 'utf8');
+      expect(content).not.toMatch(/from\s+['"][^'"]*\/mcp[\/'"]/);
+    }
 
     const viteConfig = fs.readFileSync(path.join(ROOT, 'vite.config.ts'), 'utf8');
     expect(viteConfig).not.toMatch(/resvg/i);

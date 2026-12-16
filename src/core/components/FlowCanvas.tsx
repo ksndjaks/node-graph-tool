@@ -20,6 +20,7 @@ import {
 import { Maximize2, Minus, Plus, Sparkles, Upload } from 'lucide-react';
 import { COLLAPSED_GROUP_HEIGHT, StickyNoteNode, GroupFrameNode } from '../annotations';
 import { detectCycle, findTargetGroupForPoint, getRotatedAABB } from '../engine';
+import { CORE_TECHNICAL_PRESETS } from '../presets';
 import { extensionRegistry, nodeRegistry } from '../registry';
 import { useFlowStore } from '../store';
 import { useThemeStore } from '../store/theme';
@@ -787,6 +788,21 @@ export function FlowCanvas({ onExport, onNotice }: FlowCanvasProps) {
     }
   }, [onNotice]);
 
+  const handleLoadCoreStarterPreset = useCallback((presetId: string) => {
+    const preset = CORE_TECHNICAL_PRESETS.find((candidate) => candidate.id === presetId);
+    if (!preset) return;
+    try {
+      const result = useFlowStore.getState().importProject(preset.create());
+      if (!result.ok) {
+        onNotice(result.error, 'error');
+        return;
+      }
+      onNotice(`已加载技术图模板「${preset.name}」`, 'success');
+    } catch (error) {
+      onNotice(error instanceof Error ? error.message : '加载模板失败', 'error');
+    }
+  }, [onNotice]);
+
   const handleAddStarterNode = useCallback(() => {
     const preferDl = enabledExtensions.includes('deep-learning') && Boolean(nodeRegistry.get('dl.input'));
     const starterType = preferDl ? 'dl.input' : 'core.input';
@@ -960,6 +976,25 @@ export function FlowCanvas({ onExport, onNotice }: FlowCanvasProps) {
             </div>
 
             <div className="mt-4 space-y-2.5">
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-700 dark:bg-slate-800/60">
+                <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200">
+                  <Sparkles size={13} />
+                  <span>技术图模板</span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {CORE_TECHNICAL_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => handleLoadCoreStarterPreset(preset.id)}
+                      title={preset.description}
+                      className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-700 shadow-sm transition-colors hover:bg-indigo-600 hover:text-white dark:border-slate-600 dark:bg-slate-700 dark:text-slate-200 dark:hover:bg-indigo-600 dark:hover:text-white"
+                    >
+                      {preset.name}
+                    </button>
+                  ))}
+                </div>
+              </div>
               {availablePresets.length > 0 ? (
                 <div className="rounded-xl border border-indigo-100 bg-indigo-50/50 p-3 dark:border-indigo-900/60 dark:bg-indigo-950/30">
                   <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-indigo-700 dark:text-indigo-300">

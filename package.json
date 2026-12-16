@@ -9,10 +9,18 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
-    "agent": "vite-node --script scripts/agent-cli.ts"
+    "agent": "vite-node --script scripts/bin-cli.ts",
+    "mcp": "node dist-cli/mcp-server.mjs",
+    "build:cli": "node scripts/build-cli.mjs",
+    "pack:cli": "node scripts/build-cli.mjs --pack"
+  },
+  "bin": {
+    "node-graph-cli": "dist-cli/agent-cli.mjs",
+    "node-graph-mcp": "dist-cli/mcp-server.mjs"
   },
   "dependencies": {
     "@dagrejs/dagre": "^1.1.4",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@monaco-editor/react": "^4.7.0",
     "@react-three/drei": "^9.122.0",
     "@react-three/fiber": "^8.18.0",
@@ -25,6 +33,7 @@
     "react-markdown": "^9.0.1",
     "remark-gfm": "^4.0.0",
     "three": "^0.169.0",
+    "zod": "^4.6.7",
     "zustand": "^4.5.5"
   },
   "devDependencies": {
@@ -33,6 +42,7 @@
     "@types/three": "^0.169.0",
     "@vitejs/plugin-react": "^4.3.4",
     "autoprefixer": "^10.4.20",
+    "esbuild": "^0.21.5",
     "postcss": "^8.4.49",
     "tailwindcss": "^3.4.17",
     "typescript": "^5.7.2",

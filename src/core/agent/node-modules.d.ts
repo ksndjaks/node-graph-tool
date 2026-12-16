@@ -41,6 +41,7 @@ declare module 'node:fs' {
     mtimeMs: number;
     isDirectory(): boolean;
     isFile(): boolean;
+    isSymbolicLink(): boolean;
   }
   export function existsSync(filePath: string): boolean;
   export function readFileSync(filePath: string): Uint8Array;
@@ -59,6 +60,10 @@ declare module 'node:fs' {
   export function fsyncSync(fd: number): void;
   export function renameSync(oldPath: string, newPath: string): void;
   export function realpathSync(filePath: string): string;
+  export function lstatSync(filePath: string): Stats;
+  export function symlinkSync(target: string, linkPath: string, type?: string): void;
+  export function readlinkSync(linkPath: string): string;
+  export function copyFileSync(source: string, target: string): void;
   export function chmodSync(filePath: string, mode: number): void;
   export function unlinkSync(filePath: string): void;
   export function mkdirSync(dirPath: string, options?: { recursive?: boolean }): void;
@@ -76,6 +81,10 @@ declare module 'node:fs' {
     fsyncSync: typeof fsyncSync;
     renameSync: typeof renameSync;
     realpathSync: typeof realpathSync;
+    lstatSync: typeof lstatSync;
+    symlinkSync: typeof symlinkSync;
+    readlinkSync: typeof readlinkSync;
+    copyFileSync: typeof copyFileSync;
     chmodSync: typeof chmodSync;
     unlinkSync: typeof unlinkSync;
     mkdirSync: typeof mkdirSync;
@@ -104,7 +113,8 @@ declare module 'node:http' {
 
   export interface ServerResponse {
     statusCode: number;
-    setHeader(name: string, value: string): void;
+    setHeader(name: string, value: string | number | readonly string[]): void;
+    writeHead(statusCode: number, headers?: Record<string, string | number | readonly string[]>): this;
     end(chunk?: string | Uint8Array): void;
   }
 

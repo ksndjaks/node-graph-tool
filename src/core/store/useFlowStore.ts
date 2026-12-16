@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import type { StoreApi, UseBoundStore } from 'zustand';
 import { detectCycle } from '../engine/dag';
 import { getRotatedAABB, normalizeRotation } from '../engine/geometry';
 import { computeDagreLayout } from '../engine/layout';
@@ -386,9 +387,29 @@ function syncExtensionRegistry(enabledExtensions: string[]): void {
   }
 }
 
-const initialMetadata = createMetadata();
+export interface CreateFlowStoreOptions {
+  /**
+   * 无头/隔离模式（MCP、CLI、并行测试）：
+   * - 启用状态只写入本实例的 `metadata.enabledExtensions`，绝不改写全局 `extensionRegistry` 启用位；
+   * - 不读写 `localStorage` 草稿（`restoreDraft` / `saveDraft` 需显式传入 `storage`）；
+   * - 仍可共享只读的扩展定义与节点定义注册表：`registerExtension` 只在缺失时登记，重复调用幂等。
+   */
+  isolated?: boolean;
+}
 
-export const useFlowStore = create<FlowState>()((set, get) => {
+export type FlowStoreApi = UseBoundStore<StoreApi<FlowState>>;
+
+/** 创建一套独立状态、历史栈、事务与求值结果，用于无头多项目并发。 */
+export function createFlowStore(options: CreateFlowStoreOptions = {}): FlowStoreApi {
+  const isolated = options.isolated === true;
+  const initialMetadata = createMetadata();
+  /** 只有非隔离实例才把启用状态镜像到全局注册表，供浏览器 UI 的 `getEnabled()` 读取。 */
+  const syncEnabledExtensions = (enabledExtensions: string[]): void => {
+    if (isolated) return;
+    syncExtensionRegistry(enabledExtensions);
+  };
+
+  const store = create<FlowState>()((set, get) => {
   const applyDocumentChange = (nextDocument: HistorySnapshot): boolean => {
     const state = get();
     const current = snapshotDocument(state);
@@ -697,7 +718,7 @@ export const useFlowStore = create<FlowState>()((set, get) => {
       const cycle = detectCycle(validated.value.graph.nodes, validated.value.graph.edges);
       if (cycle) return { ok: false, error: `项目中存在循环依赖: ${cycle.join(' -> ')}` };
 
-      cancelPendingDraftSave();
+      if (!isolated) cancelPendingDraftSave();
       const imported = validated.value;
       set({
         metadata: cloneValue(imported.metadata),
@@ -719,7 +740,7 @@ export const useFlowStore = create<FlowState>()((set, get) => {
         redoStack: [],
         transaction: null,
       });
-      syncExtensionRegistry(imported.metadata.enabledExtensions);
+      syncEnabledExtensions(imported.metadata.enabledExtensions);
       return { ok: true };
     },
 
@@ -753,7 +774,7 @@ export const useFlowStore = create<FlowState>()((set, get) => {
     },
 
     newProject: () => {
-      cancelPendingDraftSave();
+      if (!isolated) cancelPendingDraftSave();
       const metadata = createMetadata();
       set({
         metadata,
@@ -775,18 +796,22 @@ export const useFlowStore = create<FlowState>()((set, get) => {
         redoStack: [],
         transaction: null,
       });
-      syncExtensionRegistry([]);
+      syncEnabledExtensions([]);
     },
 
     restoreDraft: (storage?: DraftStorage) => {
+      if (isolated && storage === undefined) {
+        return { ok: false, error: '隔离实例不读取 localStorage 草稿，请显式传入 storage' };
+      }
       const draft = loadDraft(storage);
       if (!draft) return { ok: false, error: '没有可恢复的草稿' };
       return get().importProject(draft);
     },
 
     saveDraft: (storage?: DraftStorage) => {
+      if (isolated && storage === undefined) return false;
       const saved = saveDraftNow(get().exportProject(), storage);
-      if (saved) cancelPendingDraftSave();
+      if (saved && !isolated) cancelPendingDraftSave();
       return saved;
     },
 
@@ -821,7 +846,7 @@ export const useFlowStore = create<FlowState>()((set, get) => {
         transaction: null,
         selection: normalizeSelection(restored, state.selection),
       });
-      syncExtensionRegistry(restored.metadata.enabledExtensions);
+      syncEnabledExtensions(restored.metadata.enabledExtensions);
     },
 
     moveItemsSilent: (updates) => {
@@ -1008,34 +1033,44 @@ export const useFlowStore = create<FlowState>()((set, get) => {
     toggleExtension: (id, enabled) => {
       if (!extensionRegistry.get(id)) return;
       const state = get();
-      const nextEnabled = enabled ?? !extensionRegistry.isEnabled(id);
-      extensionRegistry.setEnabled(id, nextEnabled);
+      const currentlyEnabled = isolated
+        ? state.metadata.enabledExtensions.includes(id)
+        : extensionRegistry.isEnabled(id);
+      const nextEnabled = enabled ?? !currentlyEnabled;
+      // 隔离实例只改自己的 metadata，全局启用位保持只读，避免并发实例互相串扰。
+      if (!isolated) extensionRegistry.setEnabled(id, nextEnabled);
       const enabledExtensions = nextEnabled
         ? unique([...state.metadata.enabledExtensions, id])
         : state.metadata.enabledExtensions.filter((extensionId) => extensionId !== id);
       get().setMetadata({ enabledExtensions });
-      syncExtensionRegistry(enabledExtensions);
+      syncEnabledExtensions(enabledExtensions);
       set((current) => ({ extensionRevision: current.extensionRevision + 1, evaluation: undefined }));
     },
 
     registerExtension: (extension: FlowExtension) => {
-      extensionRegistry.register(extension);
-      for (const definition of extension.nodeTypes ?? []) nodeRegistry.register(definition);
-      syncExtensionRegistry(get().metadata.enabledExtensions);
+      // 定义与节点类型共享只读注册表：仅在缺失时登记，重复调用（含每次工具调用）不产生副作用。
+      if (!extensionRegistry.get(extension.id)) extensionRegistry.register(extension);
+      for (const definition of extension.nodeTypes ?? []) {
+        if (!nodeRegistry.get(definition.type)) nodeRegistry.register(definition);
+      }
+      syncEnabledExtensions(get().metadata.enabledExtensions);
       set((state) => ({ extensionRevision: state.extensionRevision + 1, evaluation: undefined }));
     },
 
     unregisterExtension: (id) => {
       const extension = extensionRegistry.get(id);
       if (!extension) return;
-      for (const definition of extension.nodeTypes ?? []) nodeRegistry.unregister(definition.type);
-      extensionRegistry.unregister(id);
+      // 隔离实例不得卸载共享定义，否则会破坏同进程的其它实例；只清自己的启用位。
+      if (!isolated) {
+        for (const definition of extension.nodeTypes ?? []) nodeRegistry.unregister(definition.type);
+        extensionRegistry.unregister(id);
+      }
       const state = get();
       const enabledExtensions = state.metadata.enabledExtensions.filter((extensionId) => extensionId !== id);
       if (enabledExtensions.length !== state.metadata.enabledExtensions.length) {
         get().setMetadata({ enabledExtensions });
       }
-      syncExtensionRegistry(enabledExtensions);
+      syncEnabledExtensions(enabledExtensions);
       set((current) => ({ extensionRevision: current.extensionRevision + 1, evaluation: undefined }));
     },
 
@@ -1154,7 +1189,7 @@ export const useFlowStore = create<FlowState>()((set, get) => {
           ? { extensionRevision: state.extensionRevision + 1, evaluation: undefined }
           : {}),
       });
-      syncExtensionRegistry(restored.metadata.enabledExtensions);
+      syncEnabledExtensions(restored.metadata.enabledExtensions);
       return { ok: true, documentRevision: nextRevision, value };
     },
 
@@ -1390,7 +1425,7 @@ export const useFlowStore = create<FlowState>()((set, get) => {
         transaction: null,
         selection: normalizeSelection(restored, state.selection),
       });
-      syncExtensionRegistry(restored.metadata.enabledExtensions);
+      syncEnabledExtensions(restored.metadata.enabledExtensions);
     },
 
     redo: () => {
@@ -1407,10 +1442,16 @@ export const useFlowStore = create<FlowState>()((set, get) => {
         transaction: null,
         selection: normalizeSelection(restored, state.selection),
       });
-      syncExtensionRegistry(restored.metadata.enabledExtensions);
+      syncEnabledExtensions(restored.metadata.enabledExtensions);
     },
 
     canUndo: () => get().undoStack.length > 0,
     canRedo: () => get().redoStack.length > 0,
   };
-});
+  });
+
+  return store;
+}
+
+/** 浏览器单例；无头进程请改用 `createFlowStore({ isolated: true })`。 */
+export const useFlowStore = createFlowStore();

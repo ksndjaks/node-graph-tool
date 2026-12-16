@@ -33,6 +33,7 @@ import {
   X,
 } from 'lucide-react';
 import { exportGraphToSvg } from '../agent';
+import { CORE_TECHNICAL_PRESETS, type CorePresetDefinition } from '../presets';
 import { extensionRegistry } from '../registry';
 import { useFlowStore } from '../store';
 import { serializeFlowProject } from '../store/persistence';
@@ -266,6 +267,20 @@ export function TopToolbar({ onExport, onNotice }: TopToolbarProps) {
     }
   };
 
+  const handleLoadCorePreset = (preset: CorePresetDefinition) => {
+    setPresetPanelOpen(false);
+    try {
+      const result = useFlowStore.getState().importProject(preset.create());
+      if (!result.ok) {
+        onNotice(result.error, 'error');
+        return;
+      }
+      onNotice(`已加载技术图模板「${preset.name}」`, 'success');
+    } catch (error) {
+      onNotice(error instanceof Error ? error.message : '加载模板失败', 'error');
+    }
+  };
+
   return (
     <>
       <header className="relative z-20 flex h-13 shrink-0 items-center gap-2 border-b border-slate-200 bg-white px-3 py-1.5 shadow-sm transition-colors dark:border-slate-700/80 dark:bg-slate-900">
@@ -487,7 +502,7 @@ export function TopToolbar({ onExport, onNotice }: TopToolbarProps) {
             </button>
 
             {presetPanelOpen ? (
-              <div className="absolute right-0 top-10 w-80 rounded-xl border border-slate-200 bg-white p-3 shadow-xl shadow-slate-900/10 dark:border-slate-700 dark:bg-slate-800 dark:shadow-black/40">
+              <div className="absolute right-0 top-10 w-96 rounded-xl border border-slate-200 bg-white p-3 shadow-xl shadow-slate-900/10 dark:border-slate-700 dark:bg-slate-800 dark:shadow-black/40">
                 <div className="flex items-center justify-between">
                   <h3 className="text-xs font-semibold text-slate-800 dark:text-slate-100">预设模板</h3>
                   <button
@@ -500,36 +515,78 @@ export function TopToolbar({ onExport, onNotice }: TopToolbarProps) {
                   </button>
                 </div>
                 <div className="mt-2 rounded-lg bg-slate-50 px-2.5 py-2 text-[11px] leading-4 text-slate-600 dark:bg-slate-900/70 dark:text-slate-300">
-                  一键加载已注册扩展提供的开箱即用项目模板，并自动启用所需扩展。
+                  技术图模板只使用核心节点；深度学习模板会按需启用对应扩展。
                 </div>
-                <div className="mt-2 max-h-72 space-y-1.5 overflow-y-auto">
-                  {availablePresets.length === 0 ? (
-                    <div className="rounded-lg border border-dashed border-slate-200 px-3 py-4 text-center text-[11px] text-slate-500 dark:border-slate-700 dark:text-slate-400">
-                      暂无可用预设模板
+                <div className="mt-2 max-h-80 space-y-3 overflow-y-auto pr-0.5">
+                  <section>
+                    <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                      <span className="flex items-center gap-1.5"><LayoutGrid size={12} />技术图模板</span>
+                      <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-500 dark:bg-slate-700 dark:text-slate-300">
+                        {CORE_TECHNICAL_PRESETS.length}
+                      </span>
                     </div>
-                  ) : availablePresets.map(({ extensionId, extensionName, preset }) => (
-                    <button
-                      key={`${extensionId}:${preset.id}`}
-                      type="button"
-                      onClick={() => handleLoadPreset(preset)}
-                      className="flex w-full cursor-pointer items-start gap-2.5 rounded-lg border border-slate-200/80 px-2.5 py-2 text-left transition-colors hover:border-indigo-200 hover:bg-indigo-50/50 dark:border-slate-700 dark:hover:border-indigo-500/60 dark:hover:bg-indigo-950/50"
-                    >
-                      <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-indigo-50 text-indigo-600 dark:bg-indigo-950 dark:text-indigo-300">
-                        <Sparkles size={13} />
-                      </span>
-                      <span className="min-w-0 flex-1">
-                        <span className="flex items-center justify-between gap-2">
-                          <span className="truncate text-[11px] font-semibold text-slate-800 dark:text-slate-100">{preset.name}</span>
-                          <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-slate-700 dark:text-slate-300">
-                            {extensionName}
+                    <div className="space-y-1.5">
+                      {CORE_TECHNICAL_PRESETS.map((preset) => (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => handleLoadCorePreset(preset)}
+                          className="flex w-full cursor-pointer items-start gap-2.5 rounded-lg border border-slate-200/80 px-2.5 py-2 text-left transition-colors hover:border-indigo-200 hover:bg-indigo-50/50 dark:border-slate-700 dark:hover:border-indigo-500/60 dark:hover:bg-indigo-950/50"
+                        >
+                          <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-indigo-50 text-indigo-600 dark:bg-indigo-950 dark:text-indigo-300">
+                            <LayoutGrid size={13} />
                           </span>
-                        </span>
-                        {preset.description ? (
-                          <span className="mt-0.5 block text-[11px] leading-4 text-slate-500 dark:text-slate-400">{preset.description}</span>
-                        ) : null}
+                          <span className="min-w-0 flex-1">
+                            <span className="flex items-center justify-between gap-2">
+                              <span className="truncate text-[11px] font-semibold text-slate-800 dark:text-slate-100">{preset.name}</span>
+                              <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-slate-700 dark:text-slate-300">
+                                {preset.category}
+                              </span>
+                            </span>
+                            <span className="mt-0.5 block text-[11px] leading-4 text-slate-500 dark:text-slate-400">{preset.description}</span>
+                            <span className="mt-0.5 block text-[11px] leading-4 text-indigo-600 dark:text-indigo-300">推荐评分档：{preset.recommendedProfile}</span>
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </section>
+                  <section>
+                    <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                      <span className="flex items-center gap-1.5"><Puzzle size={12} />深度学习扩展</span>
+                      <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-500 dark:bg-slate-700 dark:text-slate-300">
+                        {availablePresets.length}
                       </span>
-                    </button>
-                  ))}
+                    </div>
+                    <div className="space-y-1.5">
+                      {availablePresets.length === 0 ? (
+                        <div className="rounded-lg border border-dashed border-slate-200 px-3 py-4 text-center text-[11px] text-slate-500 dark:border-slate-700 dark:text-slate-400">
+                          暂无可用扩展预设
+                        </div>
+                      ) : availablePresets.map(({ extensionId, extensionName, preset }) => (
+                        <button
+                          key={`${extensionId}:${preset.id}`}
+                          type="button"
+                          onClick={() => handleLoadPreset(preset)}
+                          className="flex w-full cursor-pointer items-start gap-2.5 rounded-lg border border-slate-200/80 px-2.5 py-2 text-left transition-colors hover:border-indigo-200 hover:bg-indigo-50/50 dark:border-slate-700 dark:hover:border-indigo-500/60 dark:hover:bg-indigo-950/50"
+                        >
+                          <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-indigo-50 text-indigo-600 dark:bg-indigo-950 dark:text-indigo-300">
+                            <Sparkles size={13} />
+                          </span>
+                          <span className="min-w-0 flex-1">
+                            <span className="flex items-center justify-between gap-2">
+                              <span className="truncate text-[11px] font-semibold text-slate-800 dark:text-slate-100">{preset.name}</span>
+                              <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-slate-700 dark:text-slate-300">
+                                {extensionName}
+                              </span>
+                            </span>
+                            {preset.description ? (
+                              <span className="mt-0.5 block text-[11px] leading-4 text-slate-500 dark:text-slate-400">{preset.description}</span>
+                            ) : null}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </section>
                 </div>
               </div>
             ) : null}

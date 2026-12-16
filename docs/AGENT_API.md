@@ -1,8 +1,8 @@
-# Node Graph Tool — AI Agent 接口指南（V2.3）
+# Node Graph Tool — AI Agent 接口指南（V2.5）
 
 本项目提供面向 AI Agent 的三层开放接口：**浏览器运行时 SDK**、**Vite 本地开发 Bridge（HTTP）** 与 **纯 Node 无头 CLI**，全部复用统一的 Store 原子事务（`runAtomicBatch`）、纯几何引擎（`geometry.ts`）与同一套布局体检引擎（`layoutLinter.ts`）。
 
-V2.3 引入 Agent 独立绘图闭环：布局体检、Token 瘦身的分级查询、跨进程安全的增量文件写入与无头 PNG 栅格化。
+V2.3 引入 Agent 独立绘图闭环：布局体检、Token 瘦身的分级查询、跨进程安全的增量文件写入与无头 PNG 栅格化；V2.5 在此基础上加入**绘图质量评分**、**自动修复布局**与 **7 套纯核心技术图模板**。
 
 ---
 
@@ -12,12 +12,14 @@ V2.3 引入 Agent 独立绘图闭环：布局体检、Token 瘦身的分级查�
 
 | 方法 | 说明 |
 | --- | --- |
-| `getCapabilities(options?)` | 无参调用返回完整能力表（节点类型含 `description` / `defaultSize` / `accentColor` / `iconKey` / `defaultCustomProps` / 端口）；`{ detail: 'compact' }` 返回 Token 瘦身版；`{ group }` / `{ extension }` 可按分组或扩展过滤 |
+| `getCapabilities(options?)` | 无参调用返回完整能力表（节点类型含 `description` / `defaultSize` / `accentColor` / `iconKey` / `defaultCustomProps` / 端口）；V2.5 起额外返回 `corePresets`（7 套纯核心模板元数据，与扩展 `presets` 分栏）；`{ detail: 'compact' }` 返回 Token 瘦身版；`{ group }` / `{ extension }` 可按分组或扩展过滤 |
 | `getGraphSummary(options?)` | 无参调用返回完整图快照（含节点/连线/便利贴/分组/批注/求值/`codeWorkspace`）；`{ detail: 'compact' }` 仅返回几何与拓扑；`{ detail: 'normal' }` 追加端口、脱敏属性与摘要；`{ nodeIds }` 只返回目标节点及关联边（`counts` 始终描述全图） |
 | `lintLayout(options?)` | 运行布局体检，返回 `{ ok, documentRevision, report }`；`report` 结构见第 4 节 |
 | `buildDiagram(spec, options?)` | 声明式一步成图；`options.expectedRevision` 做乐观锁，`options.includeLayoutWarnings: true` 时额外返回 `layoutWarnings` / `layoutLint`（默认关闭，避免每次写入都跑诊断） |
 | `applyOperations(ops, options?)` | 单次原子事务批量执行；任一操作失败整批回滚并返回 `failedIndex`（失败操作下标）；同样支持 `includeLayoutWarnings` |
-| `loadPreset(presetId)` | 加载扩展预设并自动启用所需扩展 |
+| `loadPreset(presetId, options?)` | 加载核心模板或扩展预设；扩展预设自动启用所需扩展，`options.expectedRevision` 做乐观锁 |
+| `scoreLayout(options?)` | 纯函数绘图质量评分，返回 `{ score, grade, profile, metrics, penalties, weights, rulesVersion, lint }`，不修改 Store |
+| `autoFixLayout(options?)` | 规划布局修复；`dryRun: true`（默认）零修改，`dryRun: false` 且 `changed: true` 时单次原子事务写回（浏览器一步 Undo） |
 | `importProject(projectOrJson)` | 导入 `.flow.json` 对象或 JSON 字符串 |
 | `exportFlowJson()` | 导出完整 `.flow.json`（含 `schemaVersion: "1.0.0"`、`codeWorkspace` 与批注） |
 | `exportSvg()` | 纯 JS 无头渲染完整矢量 SVG |
@@ -89,7 +91,7 @@ V2.3 引入 Agent 独立绘图闭环：布局体检、Token 瘦身的分级查�
 
 ---
 
-## 3. 纯 Node 无头 CLI（`npm run agent -- <command>`）
+## 3. 纯 Node 无头 CLI（`npm run agent -- <command>` / 打包后 `node-graph-cli <command>`）
 
 无需启动浏览器即可完成 声明式成图 → 摘要查询 → 布局体检 → 增量修改 → 矢量/位图渲染 → 校验 的完整闭环。
 
@@ -104,6 +106,9 @@ V2.3 引入 Agent 独立绘图闭环：布局体检、Token 瘦身的分级查�
 | `render-svg [--in f \| --preset id] [--out out.svg]` | 无头渲染矢量 SVG |
 | `render-png [--in f \| --preset id] --out preview.png [--scale 2] [--bg transparent\|#f8fafc] [--font-file p] [--font-dir d] [--max-pixels n] [--no-system-fonts]` | 无头栅格化 PNG |
 | `export-py [--in f \| --preset id] [--out out.py]` | 导出 PyTorch `nn.Module` 代码 |
+| `presets [--out f]` | 列出 7 套核心技术图模板与扩展预设（含推荐 profile） |
+| `score --in f [--profile p] [--min-score n] [--out f]` | 绘图质量评分；未达 `--min-score` 时退出码 `1`，仍输出结构化评分 |
+| `auto-fix --in f [--dry-run] [--out f] [--expected-hash sha256] [--lock-nodes ids] [--lock-groups ids] [--max-iterations n] [--profile p] [--no-resize] [--no-port-reorient] [--no-group-expand]` | 自动修复布局；`--max-iterations` 默认 6、上限 20；原地写回默认带快照哈希守卫，无改动不写盘 |
 
 ### 3.1 退出码
 
@@ -200,6 +205,60 @@ V2.3 引入 Agent 独立绘图闭环：布局体检、Token 瘦身的分级查�
 ### 3.5 浏览器构建隔离
 
 `@resvg/resvg-js` 与 `src/core/agent/pngExporter.ts` **仅供 Node CLI 与测试使用**；`src/core/agent/index.ts` 不导出它们，浏览器入口（`src/main.tsx` → 应用）没有到 `pngExporter` 的 import 链，因此 `vite build` 的浏览器产物不会打入 resvg 原生依赖。`cliClosedLoop.test.ts` 会静态校验该隔离。
+
+### 3.6 技术图模板、质量评分与自动修复（V2.5）
+
+**7 套纯核心技术图模板**（`src/core/presets/index.ts`，零 `src/extensions/` 依赖）由独立工厂函数返回全新副本，节点使用稳定语义 ID，可直接局部修改：
+
+| 模板 id | 名称 | 推荐 profile |
+| --- | --- | --- |
+| `preset-microservices` | 微服务架构 | `architecture` |
+| `preset-database-er` | 数据库 ER 模型 | `er` |
+| `preset-network-topology` | 网络拓扑 | `architecture` |
+| `preset-cicd-pipeline` | CI / CD 流水线 | `flowchart` |
+| `preset-llm-inference` | LLM 推理流程 | `flowchart` |
+| `preset-agent-collaboration` | Agent 多角色协作 | `architecture` |
+| `preset-rag-pipeline` | RAG 检索增强 | `flowchart` |
+
+每套模板在默认权重与推荐 profile 下均为 0 error、0 overlap、评分 ≥ 88（同一套公开规则，零特判）。`example/llama-decode-flow.spec.json` 与 `.flow.json` 是可编辑的 llama.cpp decode 调用链基准，节点 ID、拓扑、分组与便利贴语义一致。
+
+**评分**（`scoreLayoutQuality`，纯函数、确定性、不修改输入）：
+
+| 等级 | 分数 | 说明 |
+| --- | --- | --- |
+| A | 90–100 | 可直接交付 |
+| B | 80–89 | 有少量可改进项 |
+| C | 70–79 | 建议先修复 |
+| D | 60–69 | 布局问题明显 |
+| F | 0–59 | 阻断交付 |
+
+5 套 profile：`default` / `architecture` / `flowchart` / `er` / `deep-learning`；分数钳制 `[0,100]`，自定义权重必须是非负有限数。扣分项与计数同源，交叉统计基于真实连线路径并排除共享端点、重合线段与端点接触；`alignmentIssues` 排除旋转节点、泳道与分组布局。
+
+**自动修复**（`planAutoFixLayout`）每次接受修复步必须同时满足四条单调门槛：`afterScore >= beforeScore`、`afterLint.errorCount <= beforeLint.errorCount`、累计 `overlapDepthPx` 不增加、且至少一项指标严格改善；任一不满足立即停止。`lockedNodeIds` 禁止移动/缩放/改端口，`lockedGroupIds` 保护分组框及其显式成员（折叠分组的隐藏成员跳过），分组扩框取原边界与成员新边界并集。
+
+```json
+{
+  "ok": true,
+  "dryRun": false,
+  "changed": true,
+  "iterations": 2,
+  "converged": true,
+  "stopReason": "converged",
+  "operationsCount": 2,
+  "beforeLint": { "issueCount": 2, "errorCount": 0 },
+  "afterLint": { "issueCount": 0, "errorCount": 0 },
+  "before": { "score": 76, "grade": "C" },
+  "after": { "score": 100, "grade": "A" },
+  "skippedReasons": [],
+  "previousHash": "<64 hex>",
+  "fileHash": "<64 hex>",
+  "hashGuarded": true
+}
+```
+
+CLI 默认实际写盘，`--dry-run` 只预演且不改变文件；MCP 的 `auto_fix_layout` 相反，默认 `dryRun: true`，需显式传 `false` 才落地。原地写回即使未传 `--expected-hash` 也会用读取时的快照哈希在锁内校验，冲突返回 `HASH_CONFLICT`（退出码 `2`）且不覆盖较新改动；`changed: false` 时不写盘、不递增版本。
+
+迭代口径全仓统一：`maxIterations` 默认 **6**、上限 **20**。`allowResize` / `allowPortReorientation` / `allowGroupExpansion` 默认 `true`；CLI 用 `--no-resize` / `--no-port-reorient` / `--no-group-expand` 关闭，关闭后规划器跳过对应修复并写入 `skippedReasons`。
 
 ---
 
@@ -337,3 +396,120 @@ npm run agent -- validate --in model.flow.json
 ```
 
 端到端行为由 `src/core/__tests__/cliClosedLoop.test.ts` 覆盖：中文/旋转/泳道/长代码/图片/故意重叠节点闭环、过期哈希 `HASH_CONFLICT`、双进程写入竞争、失败整批回滚、手工 PyTorch 代码保留、远程资源拦截、中文字体诊断、像素限额与浏览器构建隔离。
+
+
+---
+
+## 7. MCP Server（stdio，V2.5）
+
+除 SDK、Bridge 与 CLI 外，V2.5 提供标准 stdio MCP Server（10 个工具，含评分与自动修复）：
+
+```bash
+# 开发期（先 npm run build:cli）
+npm run mcp -- --workspace /abs/project   # 缺省工作区为当前目录
+
+# 打包后
+node-graph-mcp --workspace /abs/project
+```
+
+`--workspace` 决定工作区沙箱根目录（缺省为当前目录）；所有路径参数（输入、输出、字体、Bridge 发现文件、锁与临时文件）都必须落在该目录内，目录越界与符号链接逃逸返回 `PATH_OUTSIDE_WORKSPACE`。
+
+**stdout 专用于 MCP JSON-RPC**，任何日志、警告与错误只写 `stderr`；客户端不要用 `npm run` 包裹 MCP 进程（npm 会向 stdout 打印横幅）。
+
+### 7.1 工具与参数
+
+| 工具 | 参数 | 说明 |
+| --- | --- | --- |
+| `get_capabilities` | `detail`, `group`, `extension`, `mode?` | 节点类型、扩展、`corePresets` 与扩展预设；`detail: 'compact'` 时与 SDK 精简结果同构 |
+| `list_browser_sessions` | — | 列出正在运行的本地 Bridge 标签页 |
+| `build_diagram` | `spec` \| `presetId`（严格二选一）, `outPath`, `overwrite?`, `expectedHash?`, `includeLayoutWarnings?`, `mode?` | 声明式成图或加载核心模板并写入 `outPath`；默认拒绝覆盖已有文件 |
+| `inspect_graph` | `path`, `detail`, `nodeIds?`, `mode?` | 分级图摘要；`fileHash` 可作为后续 `expectedHash` |
+| `apply_operations` | `path`, `operations`, `expectedHash?`, `outPath?`, `includeLayoutWarnings?`, `mode?` | 原子批量修改；失败整批回滚并返回 `failedIndex` |
+| `lint_layout` | `path`, `options?`, `mode?` | 布局诊断与可执行 `suggestedOperations` |
+| `score_layout` | `path`, `profile?`（`default` / `architecture` / `flowchart` / `er` / `deep-learning`）, `weights?`, `includeDiagnostics?`, `mode?` | 绘图质量评分；`includeDiagnostics` 默认 `true` 返回完整 `metrics` / `penalties` / `weights` / `lint`，传 `false` 只回评分、等级、profile 与诊断计数 |
+| `auto_fix_layout` | `path`, `dryRun?`（默认 `true`）, `maxIterations?`（默认 `6`，上限 `20`）, `profile?`, `weights?`, `lockedNodeIds?`, `lockedGroupIds?`, `allowResize?`, `allowPortReorientation?`, `allowGroupExpansion?`, `outPath?`, `expectedHash?`, `includeOperations?`, `includeDiagnostics?`（默认 `false`）, `mode?` | 规划并可选写回修复；默认回包仅评分变化、诊断计数、操作数与 `skippedReasons`；`includeOperations: true` 才返回完整操作列表 |
+| `export_artifact` | `path`, `format`, `outPath`, `scale?`, `background?`, `returnImage?`, `overwrite?`, `fontFile?`, `mode?` | `format`: `svg` / `png` / `flow-json` / `pytorch` / `png-3d`；`png-3d` 仅浏览器模式；产物默认不覆盖 |
+| `validate_file` | `path`, `mode?` | `.flow.json` 结构校验与扩展求值 |
+
+`mode: 'file' | 'browser'`（默认 `file`）：`file` 直接读写磁盘；`browser` 代理到 `npm run dev` 的标签页，需要显式 `sessionId`（多标签页时禁止隐式选择），可带 `expectedRevision`、`requestId` 做乐观锁与幂等重试。
+
+`build_diagram` 的 `spec` 与 `presetId` 必须严格二选一，同传或同缺返回参数错误；核心模板加载后不启用任何扩展。`auto_fix_layout` 默认 `dryRun: true` 不影响文件、Store、版本号与 Undo；`dryRun: false` 且有改动时，原地写入走快照哈希守卫，`outPath` 另存为校验输入哈希并对新目标 `createOnly`，浏览器模式一次 Undo 恢复全部变化，`changed: false` 时不写盘、不递增版本。
+
+`auto_fix_layout` 的参数名就是工具 Schema 的顶层字段（不是 `options` 或 `scoreOptions` 嵌套对象）：`profile`、`weights` 直接放在顶层；`includeOperations` 控制是否返回 `operations`，`includeDiagnostics` 控制是否返回完整 `before` / `after` 诊断（`score_layout` 默认 `true`，`auto_fix_layout` 默认 `false`）；`allowResize`、`allowPortReorientation`、`allowGroupExpansion` 默认均为 `true`，设为 `false` 时规划器严格跳过对应修复并在 `skippedReasons` 记录原因。`maxIterations` 默认 `6`、上限 `20`（超限按 `20` 处理）。
+
+### 7.2 两层错误协议
+
+- **协议错误**：未知工具、非法 JSON-RPC 请求由 MCP 传输层直接返回 JSON-RPC error；
+- **业务错误**：文件冲突、路径越界、图数据错误、Bridge 不可用等返回正常 JSON-RPC 响应，但 `isError: true`，并给出机器可读错误码与可操作说明：
+
+```json
+{
+  "isError": true,
+  "structuredContent": {
+    "ok": false,
+    "code": "HASH_CONFLICT",
+    "currentHash": "<64 hex>",
+    "retryable": true
+  },
+  "content": [
+    { "type": "text", "text": "文件已被修改，请重新执行 inspect_graph 后再提交。" }
+  ]
+}
+```
+
+常见业务错误码：`INVALID_ARGUMENT`、`FILE_NOT_FOUND`、`FILE_EXISTS`、`PATH_OUTSIDE_WORKSPACE`、`HASH_CONFLICT`、`INVALID_PROJECT`、`UNSUPPORTED_FORMAT`、`BRIDGE_UNAVAILABLE`、`BRIDGE_UNAUTHORIZED`、`NO_READY_SESSION`、`AMBIGUOUS_SESSION`、`VIEWPORT_3D_UNAVAILABLE`、`PNG_RENDER_FAILED`、`IO_ERROR`。
+
+### 7.3 上下文与安全约束
+
+- 修改成功只返回摘要、哈希、版本号与诊断计数，不回传完整项目；需要细节时再 `inspect_graph`；
+- PNG 只通过 MCP `image` 内容块返回一次，不在 `content` 文本或 `structuredContent` 中重复 Base64；
+- Bridge 客户端只连接明确的回环地址（`127.0.0.1` / `::1`），禁用自动重定向（`redirect: 'manual'`），令牌只放在请求头，绝不进入日志、错误信息或工具响应；
+- 每次文件工具调用使用独立隔离 Store：扩展启用状态、求值、历史与手工代码互不串扰；本进程只注册一次无头深度学习扩展定义。
+
+### 7.4 客户端配置
+
+```json
+{
+  "mcpServers": {
+    "node-graph": {
+      "command": "node-graph-mcp",
+      "args": ["--workspace", "/absolute/path/to/project"]
+    }
+  }
+}
+```
+
+---
+
+## 8. 独立分发与打包（V2.4）
+
+```bash
+# 打包两个可执行入口（dist-cli/）
+npm run build:cli
+
+# 生成精简分发包并打 tarball（dist-package/ -> node-graph-tool-<version>.tgz）
+npm run pack:cli
+```
+
+产物：
+
+- `dist-cli/agent-cli.mjs`、`dist-cli/mcp-server.mjs`：单文件 ESM（带 `#!/usr/bin/env node` 且可执行），仅外部化 `@resvg/resvg-js`；
+- `dist-package/`：`bin/agent-cli.mjs`、`bin/mcp-server.mjs`、`SKILL.md`、`README.md`、`docs/AGENT_API.md` 与精简 `package.json`（只声明 `@resvg/resvg-js` 运行时依赖，不含 Three/Monaco/React/Vite）；
+- 根 `package.json` 保留 `private: true`（防止误发布），并通过 `bin` 暴露 `node-graph-cli` / `node-graph-mcp`。
+
+两个命令名都与包名不同，按 npm exec 规则需显式指定包与命令：
+
+```bash
+npx --package=./node-graph-tool-0.1.0.tgz node-graph-cli capabilities
+npx --package=./node-graph-tool-0.1.0.tgz node-graph-mcp --workspace .
+```
+
+也可以先安装 tarball：
+
+```bash
+npm install --prefix /tmp/agent-env ./node-graph-tool-0.1.0.tgz
+/tmp/agent-env/node_modules/.bin/node-graph-cli capabilities
+/tmp/agent-env/node_modules/.bin/node-graph-mcp --workspace /abs/project
+```
+
+分发包不依赖本仓库源码、`vite-node` 或开发依赖；入口是薄封装，不做 `process.argv` / `import.meta.url` 路径判断，因此 `node_modules/.bin` 符号链接与直接 `node bin/agent-cli.mjs` 行为一致。

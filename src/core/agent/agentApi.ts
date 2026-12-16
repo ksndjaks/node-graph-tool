@@ -8,15 +8,21 @@ import {
 } from '../engine';
 import { extensionRegistry, nodeRegistry, resolveNodePorts } from '../registry';
 import { useFlowStore } from '../store';
+import type { FlowStoreApi } from '../store';
 import { serializeFlowProject } from '../store/persistence';
 import type { GroupFrameAnnotation, ItemNoteAnnotation, StickyNoteAnnotation } from '../types/annotations';
 import type { NodeTypeDefinition } from '../types/extension';
 import type { CoreEdge, CoreNode, FlowPort, PortSide } from '../types/graph';
 import type { FlowProjectFile } from '../types/project';
-import type { FlowDocumentSnapshot } from '../types/store';
+import type { FlowDocumentSnapshot, FlowState } from '../types/store';
 import { cloneValue, createId, nowIso } from '../utils/id';
+import { planAutoFixLayout } from './autoFixLayout';
+import type { AutoFixLayoutPlan } from './autoFixLayout';
 import { lintLayout as runLayoutLint } from './layoutLinter';
 import type { LayoutLintOptions } from './layoutLinter';
+import { scoreLayoutQuality } from './layoutScore';
+import type { LayoutQualityScore, LayoutScoreOptions } from './layoutScore';
+import { getCorePreset, listCorePresets } from '../presets';
 import { exportGraphToSvg } from './svgExporter';
 import type {
   AgentCapabilitiesFilterOptions,
@@ -24,9 +30,12 @@ import type {
   AgentCapabilitiesResult,
   AgentCompactCapabilitiesOptions,
   AgentCompactCapabilitiesResult,
+  AgentCorePresetSummary,
   AgentCompactGraphSummaryOptions,
   AgentCompactGraphSummaryResult,
   AgentEvaluationErrorSummary,
+  AgentFullCapabilitiesOptions,
+  AgentFullGraphSummaryOptions,
   AgentGraphBBox,
   AgentGraphCounts,
   AgentGraphSummaryOptions,
@@ -34,6 +43,10 @@ import type {
   AgentLayoutLintResult,
   AgentLayoutWarningPayload,
   AgentNormalGraphSummaryOptions,
+  AgentActionResult,
+  AgentAutoFixOptions,
+  AgentAutoFixResult,
+  AgentLoadPresetOptions,
   AgentNormalGraphSummaryResult,
   AgentNoteSummary,
   AgentNoteInput,
@@ -667,9 +680,8 @@ function listCapabilityExtensions(extensionId: string | undefined) {
   return target ? extensions.filter((extension) => extension.id === target) : extensions;
 }
 
-/** Runs the layout linter over the live document without touching it. */
-function lintCurrentLayout(options?: LayoutLintOptions): AgentLayoutLintResult {
-  const state = useFlowStore.getState();
+/** Runs the layout linter over a snapshot of the given store without touching it. */
+function lintSnapshot(state: FlowState, options?: LayoutLintOptions): AgentLayoutLintResult {
   return {
     ok: true,
     documentRevision: state.documentRevision,
@@ -683,10 +695,29 @@ function buildLayoutWarnings(project: FlowProjectFile, includeLayoutWarnings: bo
   return { layoutWarnings: report.issues, layoutLint: report };
 }
 
-function getCapabilities(): AgentCapabilitiesResult;
-function getCapabilities(options: AgentCompactCapabilitiesOptions): AgentCompactCapabilitiesResult;
-function getCapabilities(options?: AgentCapabilitiesOptions): AgentCapabilitiesResult | AgentCompactCapabilitiesResult {
-  const state = useFlowStore.getState();
+/**
+ * Core technical templates as advertised by `get_capabilities`.
+ * They belong to no extension, so an extension-filtered query hides them.
+ */
+function listCorePresetSummaries(
+  options?: AgentCapabilitiesFilterOptions,
+): AgentCorePresetSummary[] {
+  if (options?.extension) return [];
+  return listCorePresets().map((preset) => ({
+    id: preset.id,
+    name: preset.name,
+    ...(preset.description !== undefined ? { description: preset.description } : {}),
+    ...(preset.category !== undefined ? { category: preset.category } : {}),
+    ...(preset.recommendedProfile !== undefined
+      ? { recommendedProfile: preset.recommendedProfile }
+      : {}),
+  }));
+}
+
+function buildCapabilities(
+  state: FlowState,
+  options?: AgentCapabilitiesOptions,
+): AgentCapabilitiesResult | AgentCompactCapabilitiesResult {
   const enabledSet = new Set(state.metadata.enabledExtensions);
   const definitions = listCapabilityNodeDefinitions(options);
   const extensions = listCapabilityExtensions(options?.extension);
@@ -708,6 +739,7 @@ function getCapabilities(options?: AgentCapabilitiesOptions): AgentCapabilitiesR
         enabled: enabledSet.has(extension.id),
         presets: (extension.presets ?? []).map((preset) => preset.id),
       })),
+      corePresets: listCorePresetSummaries(options).map((preset) => preset.id),
     };
   }
 
@@ -741,6 +773,7 @@ function getCapabilities(options?: AgentCapabilitiesOptions): AgentCapabilitiesR
       })),
       capabilities: extension.agentCapabilities?.describeCapabilities?.(),
     })),
+    corePresets: listCorePresetSummaries(options),
     formats: {
       export: ['flow-json', 'svg', 'png-2d', 'png-3d', 'code'],
       edgePathStyles: ['bezier', 'straight', 'step', 'smoothstep'],
@@ -751,14 +784,10 @@ function getCapabilities(options?: AgentCapabilitiesOptions): AgentCapabilitiesR
   };
 }
 
-function getGraphSummary(): AgentGraphSummaryResult;
-function getGraphSummary(options: AgentCompactGraphSummaryOptions): AgentCompactGraphSummaryResult;
-function getGraphSummary(options: AgentNormalGraphSummaryOptions): AgentNormalGraphSummaryResult;
-function getGraphSummary(options?: AgentGraphSummaryOptions):
-  | AgentGraphSummaryResult
-  | AgentCompactGraphSummaryResult
-  | AgentNormalGraphSummaryResult {
-  const state = useFlowStore.getState();
+function buildGraphSummary(
+  state: FlowState,
+  options?: AgentGraphSummaryOptions,
+): AgentGraphSummaryResult | AgentCompactGraphSummaryResult | AgentNormalGraphSummaryResult {
   const nodeIdFilter = normalizeNodeIdFilter(options?.nodeIds);
   const nodeSet = nodeIdFilter ? new Set(nodeIdFilter) : null;
   const nodes = nodeSet ? state.nodes.filter((node) => nodeSet.has(node.id)) : state.nodes;
@@ -945,6 +974,13 @@ function getGraphSummary(options?: AgentGraphSummaryOptions):
 }
 
 export interface AgentApiDeps {
+  /**
+   * 注入的 Store 实例。无头进程请传 `createFlowStore({ isolated: true })`，
+   * 缺省使用浏览器单例 `useFlowStore`。
+   */
+  store?: FlowStoreApi;
+  /** 无头/隔离语义：不依赖浏览器渲染与全局扩展启用位。 */
+  isolated?: boolean;
   waitForRenderSettled?: () => Promise<void>;
   rasterizeSvg?: (svg: string, width: number, height: number, scale: number) => Promise<string>;
 }
@@ -952,20 +988,124 @@ export interface AgentApiDeps {
 const MAX_CAPTURE_RETRIES = 3;
 
 export function createAgentApi(deps: AgentApiDeps = {}): NodeGraphAgentApi {
+  // 所有读写只走注入实例，绝不隐式落到全局 useFlowStore（并行 MCP/CLI 串扰的根因）。
+  const store = deps.store ?? useFlowStore;
+  const isolated = deps.isolated === true;
   const settleRender = deps.waitForRenderSettled ?? waitForRenderSettled;
   const rasterizeSvg = deps.rasterizeSvg ?? rasterizeSvgToPngDataUrl;
+  const getState = (): FlowState => store.getState();
+
+  function capabilities(): AgentCapabilitiesResult;
+  function capabilities(options: AgentCompactCapabilitiesOptions): AgentCompactCapabilitiesResult;
+  function capabilities(options?: AgentFullCapabilitiesOptions): AgentCapabilitiesResult;
+  function capabilities(
+    options?: AgentCapabilitiesOptions,
+  ): AgentCapabilitiesResult | AgentCompactCapabilitiesResult {
+    return buildCapabilities(getState(), options);
+  }
+
+  function summary(): AgentGraphSummaryResult;
+  function summary(options: AgentCompactGraphSummaryOptions): AgentCompactGraphSummaryResult;
+  function summary(options: AgentNormalGraphSummaryOptions): AgentNormalGraphSummaryResult;
+  function summary(options?: AgentFullGraphSummaryOptions): AgentGraphSummaryResult;
+  function summary(
+    options?: AgentGraphSummaryOptions,
+  ): AgentGraphSummaryResult | AgentCompactGraphSummaryResult | AgentNormalGraphSummaryResult {
+    return buildGraphSummary(getState(), options);
+  }
+
+  function describeError(error: unknown): string {
+    return error instanceof Error ? error.message : String(error);
+  }
+
+  function scoreLayout(
+    options?: LayoutScoreOptions,
+  ): AgentActionResult<{ score: LayoutQualityScore }> {
+    const state = getState();
+    try {
+      return {
+        ok: true as const,
+        documentRevision: state.documentRevision,
+        score: scoreLayoutQuality(state.exportProject(), options),
+      };
+    } catch (error) {
+      return {
+        ok: false as const,
+        code: 'VALIDATION_ERROR' as const,
+        error: describeError(error),
+        documentRevision: state.documentRevision,
+      };
+    }
+  }
+
+  function autoFixLayout(options?: AgentAutoFixOptions): AgentActionResult<AgentAutoFixResult> {
+    const state = getState();
+    if (state.transaction !== null) {
+      return {
+        ok: false as const,
+        code: 'TRANSACTION_IN_PROGRESS' as const,
+        error: '当前存在未完成的交互事务，无法自动修复布局',
+        documentRevision: state.documentRevision,
+      };
+    }
+    const dryRun = options?.dryRun !== false;
+    let plan: AutoFixLayoutPlan;
+    try {
+      plan = planAutoFixLayout(state.exportProject(), options);
+    } catch (error) {
+      return {
+        ok: false as const,
+        code: 'VALIDATION_ERROR' as const,
+        error: describeError(error),
+        documentRevision: state.documentRevision,
+      };
+    }
+    if (dryRun || !plan.changed || plan.operations.length === 0) {
+      return {
+        ok: true as const,
+        documentRevision: state.documentRevision,
+        dryRun,
+        changed: plan.changed,
+        applied: false,
+        plan,
+      };
+    }
+    // One atomic batch keeps the whole repair as a single undo step in the browser.
+    const batch = state.runAtomicBatch((draft) => {
+      for (const operation of plan.operations) applySingleOperation(draft, operation);
+    }, { expectedRevision: options?.expectedRevision });
+    if (!batch.ok) {
+      return {
+        ok: false as const,
+        code: batch.code,
+        error: batch.error,
+        documentRevision: getState().documentRevision,
+      };
+    }
+    return {
+      ok: true as const,
+      documentRevision: batch.documentRevision,
+      dryRun: false,
+      changed: true,
+      applied: true,
+      plan,
+      project: getState().exportProject(),
+    };
+  }
 
   return {
-    getCapabilities,
-    getGraphSummary,
-    lintLayout: lintCurrentLayout,
+    getCapabilities: capabilities,
+    getGraphSummary: summary,
+    lintLayout: (options?: LayoutLintOptions) => lintSnapshot(getState(), options),
+    scoreLayout,
+    autoFixLayout,
 
     applyOperations(operations, options) {
       if (!Array.isArray(operations)) {
         return { ok: false, code: 'INVALID_PAYLOAD', error: 'operations 必须是数组' };
       }
       const failure: { failedIndex?: number } = {};
-      const batch = useFlowStore.getState().runAtomicBatch((draft) => {
+      const batch = getState().runAtomicBatch((draft) => {
         for (let index = 0; index < operations.length; index += 1) {
           const operation = operations[index];
           try {
@@ -988,10 +1128,10 @@ export function createAgentApi(deps: AgentApiDeps = {}): NodeGraphAgentApi {
           code: batch.code,
           error: batch.error,
           ...(failure.failedIndex !== undefined ? { failedIndex: failure.failedIndex } : {}),
-          documentRevision: useFlowStore.getState().documentRevision,
+          documentRevision: getState().documentRevision,
         };
       }
-      const project = useFlowStore.getState().exportProject();
+      const project = getState().exportProject();
       return {
         ok: true,
         documentRevision: batch.documentRevision,
@@ -1006,7 +1146,7 @@ export function createAgentApi(deps: AgentApiDeps = {}): NodeGraphAgentApi {
         return { ok: false, code: 'INVALID_PAYLOAD', error: 'spec.nodes 必须是数组' };
       }
 
-      const batch = useFlowStore.getState().runAtomicBatch((draft) => {
+      const batch = getState().runAtomicBatch((draft) => {
         const timestamp = nowIso();
         const replaceExisting = spec.replaceExisting !== false;
         if (replaceExisting) {
@@ -1162,10 +1302,10 @@ export function createAgentApi(deps: AgentApiDeps = {}): NodeGraphAgentApi {
           ok: false,
           code: batch.code,
           error: batch.error,
-          documentRevision: useFlowStore.getState().documentRevision,
+          documentRevision: getState().documentRevision,
         };
       }
-      const project = useFlowStore.getState().exportProject();
+      const project = getState().exportProject();
       return {
         ok: true,
         documentRevision: batch.documentRevision,
@@ -1176,75 +1316,91 @@ export function createAgentApi(deps: AgentApiDeps = {}): NodeGraphAgentApi {
       };
     },
 
-    loadPreset(presetId: string) {
-      const store = useFlowStore.getState();
-      if (store.transaction !== null) {
+    loadPreset(presetId: string, options?: AgentLoadPresetOptions) {
+      const state = getState();
+      if (state.transaction !== null) {
         return {
           ok: false,
           code: 'TRANSACTION_IN_PROGRESS',
           error: '当前存在未完成的交互事务，无法加载预设',
-          documentRevision: store.documentRevision,
+          documentRevision: state.documentRevision,
         };
       }
-      const preset = extensionRegistry
-        .list()
-        .flatMap((extension) => extension.presets ?? [])
-        .find((candidate) => candidate.id === presetId);
-      if (!preset) {
+      // Optimistic lock: a stale browser request must never overwrite newer canvas edits.
+      if (
+        options?.expectedRevision !== undefined
+        && options.expectedRevision !== state.documentRevision
+      ) {
+        return {
+          ok: false,
+          code: 'REVISION_CONFLICT',
+          error: `文档版本冲突：期望 ${options.expectedRevision}，当前为 ${state.documentRevision}`,
+          documentRevision: state.documentRevision,
+        };
+      }
+      const corePreset = getCorePreset(presetId);
+      const extensionPreset = corePreset
+        ? undefined
+        : extensionRegistry
+          .list()
+          .flatMap((extension) => extension.presets ?? [])
+          .find((candidate) => candidate.id === presetId);
+      if (!corePreset && !extensionPreset) {
         return {
           ok: false,
           code: 'VALIDATION_ERROR',
           error: `未找到预设模板: ${presetId}`,
-          documentRevision: store.documentRevision,
+          documentRevision: state.documentRevision,
         };
       }
-      const imported = store.importProject(preset.create());
+      const imported = state.importProject(corePreset ? corePreset.create() : extensionPreset!.create());
       if (!imported.ok) {
         return {
           ok: false,
           code: 'VALIDATION_ERROR',
           error: imported.error,
-          documentRevision: useFlowStore.getState().documentRevision,
+          documentRevision: getState().documentRevision,
         };
       }
       return {
         ok: true,
-        documentRevision: useFlowStore.getState().documentRevision,
+        documentRevision: getState().documentRevision,
         presetId,
-        project: useFlowStore.getState().exportProject(),
+        project: getState().exportProject(),
+        source: corePreset ? 'core' as const : 'extension' as const,
       };
     },
 
     importProject(projectOrJson) {
-      const store = useFlowStore.getState();
-      if (store.transaction !== null) {
+      const state = getState();
+      if (state.transaction !== null) {
         return {
           ok: false,
           code: 'TRANSACTION_IN_PROGRESS',
           error: '当前存在未完成的交互事务，无法导入项目',
-          documentRevision: store.documentRevision,
+          documentRevision: state.documentRevision,
         };
       }
       const imported = typeof projectOrJson === 'string'
-        ? store.importProjectFromJson(projectOrJson)
-        : store.importProject(projectOrJson);
+        ? state.importProjectFromJson(projectOrJson)
+        : state.importProject(projectOrJson);
       if (!imported.ok) {
         return {
           ok: false,
           code: 'VALIDATION_ERROR',
           error: imported.error,
-          documentRevision: useFlowStore.getState().documentRevision,
+          documentRevision: getState().documentRevision,
         };
       }
       return {
         ok: true,
-        documentRevision: useFlowStore.getState().documentRevision,
-        project: useFlowStore.getState().exportProject(),
+        documentRevision: getState().documentRevision,
+        project: getState().exportProject(),
       };
     },
 
     exportFlowJson() {
-      const state = useFlowStore.getState();
+      const state = getState();
       const project = state.exportProject();
       return {
         ok: true,
@@ -1255,7 +1411,7 @@ export function createAgentApi(deps: AgentApiDeps = {}): NodeGraphAgentApi {
     },
 
     exportSvg() {
-      const state = useFlowStore.getState();
+      const state = getState();
       const rendered = exportGraphToSvg({
         nodes: state.nodes,
         edges: state.edges,
@@ -1273,7 +1429,7 @@ export function createAgentApi(deps: AgentApiDeps = {}): NodeGraphAgentApi {
 
     async exportCode() {
       for (let attempt = 0; attempt <= MAX_CAPTURE_RETRIES; attempt += 1) {
-        const state = useFlowStore.getState();
+        const state = getState();
         const snapshotRevision = state.documentRevision;
         const enabledExtensions = extensionRegistry
           .list()
@@ -1295,7 +1451,7 @@ export function createAgentApi(deps: AgentApiDeps = {}): NodeGraphAgentApi {
             enabledExtensions,
             state.extensionData,
           );
-          if (useFlowStore.getState().documentRevision !== snapshotRevision) {
+          if (getState().documentRevision !== snapshotRevision) {
             continue;
           }
         }
@@ -1308,7 +1464,7 @@ export function createAgentApi(deps: AgentApiDeps = {}): NodeGraphAgentApi {
           codeWorkspace: state.codeWorkspace,
         });
 
-        if (useFlowStore.getState().documentRevision !== snapshotRevision) {
+        if (getState().documentRevision !== snapshotRevision) {
           continue;
         }
 
@@ -1335,14 +1491,23 @@ export function createAgentApi(deps: AgentApiDeps = {}): NodeGraphAgentApi {
         ok: false,
         code: 'REVISION_CONFLICT',
         error: '导出代码期间图文档持续并发变更，请稍后重试',
-        documentRevision: useFlowStore.getState().documentRevision,
+        documentRevision: getState().documentRevision,
       };
     },
 
     async capturePreviewPng(options: CapturePreviewPngOptions) {
+      if (isolated) {
+        // 无头进程没有 DOM/WebGL：显式失败，避免静默回退到全局 Store 或浏览器画布。
+        return {
+          ok: false,
+          code: options.target === 'viewport3d' ? 'VIEWPORT_3D_UNAVAILABLE' : 'INTERNAL_ERROR',
+          error: '无头/隔离模式不支持 DOM 截图，请使用 exportSvg + Node PNG 导出器',
+          documentRevision: getState().documentRevision,
+        };
+      }
       for (let attempt = 0; attempt <= MAX_CAPTURE_RETRIES; attempt += 1) {
         await settleRender();
-        const state = useFlowStore.getState();
+        const state = getState();
         const snapshotRevision = state.documentRevision;
 
         if (options.target === 'viewport3d') {
@@ -1359,7 +1524,7 @@ export function createAgentApi(deps: AgentApiDeps = {}): NodeGraphAgentApi {
             };
           }
           const dataUrl = await provider.agentCapabilities.capturePreviewPng();
-          if (useFlowStore.getState().documentRevision !== snapshotRevision) {
+          if (getState().documentRevision !== snapshotRevision) {
             continue;
           }
           if (!dataUrl) {
@@ -1392,7 +1557,7 @@ export function createAgentApi(deps: AgentApiDeps = {}): NodeGraphAgentApi {
           const height = options.height ?? rendered.height;
           const scale = options.scale ?? 2;
           const dataUrl = await rasterizeSvg(rendered.svg, width, height, scale);
-          if (useFlowStore.getState().documentRevision !== snapshotRevision) {
+          if (getState().documentRevision !== snapshotRevision) {
             continue;
           }
           return {
@@ -1416,7 +1581,7 @@ export function createAgentApi(deps: AgentApiDeps = {}): NodeGraphAgentApi {
         ok: false,
         code: 'REVISION_CONFLICT',
         error: '截图期间图文档持续并发变更，请稍后重试',
-        documentRevision: useFlowStore.getState().documentRevision,
+        documentRevision: getState().documentRevision,
       };
     },
   };

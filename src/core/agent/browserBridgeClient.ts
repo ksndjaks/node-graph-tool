@@ -1,4 +1,6 @@
 import { useFlowStore } from '../store';
+import type { AutoFixLayoutOptions } from './autoFixLayout';
+import type { LayoutScoreOptions, LayoutScoreProfile, LayoutScoreWeights } from './layoutScore';
 import type { AgentErrorCode, AgentOperation, DiagramSpec, NodeGraphAgentApi } from './types';
 
 interface BridgeBootstrapConfig {
@@ -9,7 +11,16 @@ interface BridgeBootstrapConfig {
 /** One queued bridge command as the browser tab receives it. */
 export interface BridgeCommandPayload {
   commandId: string;
-  kind: 'capabilities' | 'state' | 'lint' | 'operations' | 'diagram' | 'preset' | 'export';
+  kind:
+    | 'capabilities'
+    | 'state'
+    | 'lint'
+    | 'score'
+    | 'operations'
+    | 'diagram'
+    | 'preset'
+    | 'auto-fix'
+    | 'export';
   payload: Record<string, unknown>;
 }
 
@@ -24,6 +35,41 @@ function createSessionId(): string {
     return crypto.randomUUID();
   }
   return `tab_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** Picks only the documented scoring fields out of an untrusted Bridge payload. */
+function readScoreOptions(payload: Record<string, unknown>): LayoutScoreOptions {
+  const options: LayoutScoreOptions = {};
+  if (typeof payload.profile === 'string') options.profile = payload.profile as LayoutScoreProfile;
+  if (typeof payload.weights === 'object' && payload.weights !== null) {
+    options.weights = payload.weights as Partial<LayoutScoreWeights>;
+  }
+  return options;
+}
+
+/** Picks only the documented auto-fix fields out of an untrusted Bridge payload. */
+function readAutoFixOptions(payload: Record<string, unknown>): AutoFixLayoutOptions {
+  const options: AutoFixLayoutOptions = {};
+  if (typeof payload.maxIterations === 'number') options.maxIterations = payload.maxIterations;
+  if (typeof payload.overlapSeparationPx === 'number') options.overlapSeparationPx = payload.overlapSeparationPx;
+  if (typeof payload.allowResize === 'boolean') options.allowResize = payload.allowResize;
+  if (typeof payload.allowPortReorientation === 'boolean') options.allowPortReorientation = payload.allowPortReorientation;
+  if (typeof payload.allowGroupExpansion === 'boolean') options.allowGroupExpansion = payload.allowGroupExpansion;
+  if (typeof payload.maxDisplacementPx === 'number') options.maxDisplacementPx = payload.maxDisplacementPx;
+  if (typeof payload.profile === 'string') options.profile = payload.profile as LayoutScoreProfile;
+  if (typeof payload.weights === 'object' && payload.weights !== null) {
+    options.weights = payload.weights as Partial<LayoutScoreWeights>;
+  }
+  if (typeof payload.scoreOptions === 'object' && payload.scoreOptions !== null) {
+    options.scoreOptions = payload.scoreOptions as LayoutScoreOptions;
+  }
+  if (Array.isArray(payload.lockedNodeIds)) {
+    options.lockedNodeIds = payload.lockedNodeIds.filter((value): value is string => typeof value === 'string');
+  }
+  if (Array.isArray(payload.lockedGroupIds)) {
+    options.lockedGroupIds = payload.lockedGroupIds.filter((value): value is string => typeof value === 'string');
+  }
+  return options;
 }
 
 function statusForErrorCode(code: AgentErrorCode | undefined): number {
@@ -134,8 +180,35 @@ export async function executeBridgeCommand(
           response: result as unknown as Record<string, unknown>,
         };
       }
+      case 'score': {
+        const result = api.scoreLayout(readScoreOptions(payload));
+        return {
+          status: result.ok ? 200 : statusForErrorCode(result.code),
+          response: result as unknown as Record<string, unknown>,
+        };
+      }
       case 'preset': {
-        const result = api.loadPreset(String(payload.presetId ?? ''));
+        const expectedRevision = typeof payload.expectedRevision === 'number'
+          ? payload.expectedRevision
+          : undefined;
+        const result = api.loadPreset(
+          String(payload.presetId ?? ''),
+          expectedRevision !== undefined ? { expectedRevision } : undefined,
+        );
+        return {
+          status: result.ok ? 200 : statusForErrorCode(result.code),
+          response: result as unknown as Record<string, unknown>,
+        };
+      }
+      case 'auto-fix': {
+        const expectedRevision = typeof payload.expectedRevision === 'number'
+          ? payload.expectedRevision
+          : undefined;
+        const result = api.autoFixLayout({
+          ...readAutoFixOptions(payload),
+          dryRun: payload.dryRun !== false,
+          ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+        });
         return {
           status: result.ok ? 200 : statusForErrorCode(result.code),
           response: result as unknown as Record<string, unknown>,

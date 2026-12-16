@@ -1,10 +1,22 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
-import { fileURLToPath } from 'node:url';
-import { createHash } from 'node:crypto';
 import { createAgentApi } from '../src/core/agent/agentApi';
+import {
+  DEFAULT_AUTO_FIX_ITERATIONS,
+  MAX_AUTO_FIX_ITERATIONS,
+  planAutoFixLayout,
+  type AutoFixLayoutPlan,
+} from '../src/core/agent/autoFixLayout';
 import { lintLayout } from '../src/core/agent/layoutLinter';
+import {
+  LAYOUT_SCORE_PROFILES,
+  scoreLayoutQuality,
+  type LayoutQualityScore,
+  type LayoutScoreProfile,
+} from '../src/core/agent/layoutScore';
+import { computeFileHash, writeBinaryFileAtomic, writeProjectFileAtomic } from '../src/core/agent/workspaceFs';
+import { listCorePresets } from '../src/core/presets/index';
 import { runExtensionPipeline } from '../src/core/engine/pipeline';
 import { extensionRegistry } from '../src/core/registry';
 import { useFlowStore } from '../src/core/store';
@@ -164,10 +176,9 @@ function encodeUtf8(text: string): Uint8Array {
   return new TextEncoder().encode(text);
 }
 
-/** 原始字节 SHA-256（64 位小写十六进制）。 */
-export function sha256Hex(bytes: Uint8Array): string {
-  return createHash('sha256').update(bytes).digest('hex');
-}
+/** 原始字节 SHA-256（64 位小写十六进制；复用 workspaceFs 的哈希口径）。 */
+export const sha256Hex = computeFileHash;
+
 
 function readFileHash(filePath: string): string | null {
   try {
@@ -192,18 +203,8 @@ function loadDocument(io: CliIo, filePath: string): LoadedDocument {
   return { filePath, text: utf8Decoder.decode(bytes), bytes, fileHash: sha256Hex(bytes) };
 }
 
-function errorCode(error: unknown): string | undefined {
-  if (error === null || typeof error !== 'object') return undefined;
-  const code = (error as { code?: unknown }).code;
-  return typeof code === 'string' ? code : undefined;
-}
-
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function randomSuffix(): string {
-  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
 }
 
 type ReadableFlag = string | boolean | undefined;
@@ -235,154 +236,53 @@ function normalizeHash(value: ReadableFlag): string | undefined {
 }
 
 // ----------------------------------------------------------------
-// 文件锁 + 原子写入（同目录临时文件 -> 锁内校验哈希 -> 原子 rename）
+// 原子写入：复用 workspaceFs 的锁 / 哈希 / 临时文件实现
 // ----------------------------------------------------------------
-
-const DEFAULT_LOCK_TIMEOUT_MS = 5000;
-const DEFAULT_LOCK_POLL_MS = 20;
-const DEFAULT_LOCK_STALE_MS = 30_000;
-
-interface LockHandle {
-  fd: number;
-  lockPath: string;
-}
-
-function tryAcquireLock(lockPath: string, staleMs: number, retried = false): LockHandle | null {
-  try {
-    const fd = fs.openSync(lockPath, 'wx', 0o600);
-    try {
-      fs.writeSync(fd, encodeUtf8(JSON.stringify({ pid: process.pid, at: new Date().toISOString() })));
-    } catch {
-      // 锁文件内容只用于排查，写入失败不影响互斥语义
-    }
-    return { fd, lockPath };
-  } catch (error) {
-    if (errorCode(error) !== 'EEXIST') throw error;
-    if (!retried && staleMs > 0) {
-      try {
-        const stat = fs.statSync(lockPath);
-        if (Date.now() - stat.mtimeMs > staleMs) {
-          fs.unlinkSync(lockPath);
-          return tryAcquireLock(lockPath, staleMs, true);
-        }
-      } catch {
-        // 锁可能刚好被释放，交给下一轮轮询
-      }
-    }
-    return null;
-  }
-}
-
-function releaseLock(handle: LockHandle): void {
-  try {
-    fs.closeSync(handle.fd);
-  } catch {
-    // ignore
-  }
-  try {
-    fs.unlinkSync(handle.lockPath);
-  } catch {
-    // ignore
-  }
-}
 
 export interface AtomicWriteOptions {
   targetPath: string;
   data: Uint8Array;
-  /** 期望的「修改前哈希」；与锁内实测哈希不一致时拒绝写入。 */
   expectedHash?: string;
-  /** 参与 expectedHash 校验的文件，默认等于 targetPath。 */
-  verifyPath?: string;
+  createOnly?: boolean;
   lockTimeoutMs?: number;
   lockPollMs?: number;
   lockStaleMs?: number;
-  sleep?: (ms: number) => Promise<void>;
 }
 
 export type AtomicWriteResult =
   | { ok: true; target: string; previousHash: string | null; fileHash: string }
   | {
       ok: false;
-      code: 'HASH_CONFLICT' | 'LOCK_TIMEOUT' | 'WRITE_FAILED';
+      code: 'HASH_CONFLICT' | 'LOCK_TIMEOUT' | 'FILE_EXISTS' | 'WRITE_FAILED';
       error: string;
       expectedHash?: string;
       previousHash?: string | null;
     };
 
+/** 原始字节原子写入（CLI 与测试共用；锁与哈希语义统一来自 workspaceFs）。 */
 export async function writeFileAtomic(options: AtomicWriteOptions): Promise<AtomicWriteResult> {
-  const target = path.resolve(options.targetPath);
-  const verifyPath = path.resolve(options.verifyPath ?? options.targetPath);
-  const lockPath = `${target}.lock`;
-  const timeoutMs = options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
-  const pollMs = options.lockPollMs ?? DEFAULT_LOCK_POLL_MS;
-  const staleMs = options.lockStaleMs ?? DEFAULT_LOCK_STALE_MS;
-  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); }));
-  const startedAt = Date.now();
-
-  try {
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-  } catch (error) {
-    return { ok: false, code: 'WRITE_FAILED', error: `无法创建目录: ${errorMessage(error)}` };
+  const result = await writeBinaryFileAtomic({
+    path: options.targetPath,
+    bytes: options.data,
+    ...(options.expectedHash !== undefined ? { expectedHash: options.expectedHash } : {}),
+    ...(options.createOnly !== undefined ? { createOnly: options.createOnly } : {}),
+    ...(options.lockTimeoutMs !== undefined ? { lockTimeoutMs: options.lockTimeoutMs } : {}),
+    ...(options.lockPollMs !== undefined ? { lockPollMs: options.lockPollMs } : {}),
+    ...(options.lockStaleMs !== undefined ? { lockStaleMs: options.lockStaleMs } : {}),
+  });
+  if (result.ok) {
+    return { ok: true, target: result.path, previousHash: result.previousHash, fileHash: result.fileHash };
   }
-
-  let handle: LockHandle | null = null;
-  for (;;) {
-    try {
-      handle = tryAcquireLock(lockPath, staleMs);
-    } catch (error) {
-      return { ok: false, code: 'WRITE_FAILED', error: `无法创建锁文件: ${errorMessage(error)}` };
-    }
-    if (handle !== null) break;
-    if (Date.now() - startedAt >= timeoutMs) {
-      return {
-        ok: false,
-        code: 'LOCK_TIMEOUT',
-        error: `等待文件锁超时（${timeoutMs}ms）: ${lockPath}`,
-      };
-    }
-    await sleep(pollMs);
-  }
-
-  let tempPath: string | null = null;
-  try {
-    // 锁内重新读取并校验哈希，消除「读后比较」的并发覆盖窗口。
-    const previousHash = readFileHash(verifyPath);
-    if (options.expectedHash !== undefined) {
-      const expected = options.expectedHash.toLowerCase();
-      if (previousHash === null || previousHash !== expected) {
-        return {
-          ok: false,
-          code: 'HASH_CONFLICT',
-          error: `文件哈希与预期不一致，已拒绝写入: expected=${expected} previous=${previousHash ?? '<missing>'}`,
-          expectedHash: expected,
-          previousHash,
-        };
-      }
-    }
-
-    tempPath = path.join(path.dirname(target), `.${path.basename(target)}.${process.pid}.${randomSuffix()}.tmp`);
-    const fd = fs.openSync(tempPath, 'wx', 0o644);
-    try {
-      fs.writeSync(fd, options.data);
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    fs.renameSync(tempPath, target);
-    tempPath = null;
-    return { ok: true, target, previousHash, fileHash: sha256Hex(options.data) };
-  } catch (error) {
-    return { ok: false, code: 'WRITE_FAILED', error: `原子写入失败: ${errorMessage(error)}` };
-  } finally {
-    if (tempPath !== null) {
-      try {
-        fs.unlinkSync(tempPath);
-      } catch {
-        // ignore
-      }
-    }
-    releaseLock(handle);
-  }
+  const code = result.code === 'HASH_CONFLICT' || result.code === 'LOCK_TIMEOUT' || result.code === 'FILE_EXISTS'
+    ? result.code
+    : 'WRITE_FAILED';
+  return {
+    ok: false,
+    code,
+    error: result.error,
+    ...(result.expectedHash !== undefined ? { expectedHash: result.expectedHash } : {}),
+    ...(result.previousHash !== undefined ? { previousHash: result.previousHash } : {}),
+  };
 }
 
 function ensureHeadlessExtensionsRegistered(): void {
@@ -478,6 +378,7 @@ function usageText(): string {
     '可用命令:',
     '  capabilities [--group <name>] [--extension <id>] [--detail compact|full] [--compact] [--out file.json]',
     '                                                   输出可用节点类型、扩展与格式能力（默认紧凑输出）',
+    '  presets [--out file.json]                         列出核心技术图模板与扩展预设',
     '  build [--spec spec.json | --preset id] [--out out.flow.json] [--svg out.svg] [--py out.py]',
     '                                                   声明式成图或加载预设并导出产物',
     '  inspect --in project.flow.json [--detail compact|normal|full] [--nodes id1,id2] [--compact] [--out file.json]',
@@ -486,6 +387,12 @@ function usageText(): string {
     '                                                   空间布局体检（7 类诊断码）',
     '  apply-ops --in project.flow.json --ops ops.json|- [--out out.flow.json] [--expected-hash <sha256>] [--lint]',
     '                                                   原子批量应用操作（同目录临时文件 + 独占锁 + 锁内哈希校验 + rename）',
+    '  score --in project.flow.json [--profile default|architecture|flowchart|er|deep-learning] [--min-score 88]',
+    '             [--out file]                          绘图质量评分（未达 --min-score 时退出码 1，仍输出结构化 JSON）',
+    '  auto-fix --in project.flow.json [--dry-run] [--out out.flow.json] [--expected-hash <sha256>]',
+    '             [--lock-nodes id1,id2] [--lock-groups id1,id2] [--max-iterations 6] [--profile <p>]',
+    '             [--no-resize] [--no-port-reorient] [--no-group-expand]',
+    '                                                   自动修复布局（四条单调门槛；原地写回默认带快照哈希守卫）',
     '  validate --in project.flow.json                  校验 .flow.json 结构并运行扩展求值',
     '  render-svg [--in project.flow.json | --preset id] [--out out.svg]',
     '                                                   无头渲染导出矢量 SVG',
@@ -499,6 +406,50 @@ function usageText(): string {
   ].join('\n');
 }
 
+function scoreSummary(score: LayoutQualityScore) {
+  return {
+    score: score.score,
+    grade: score.grade,
+    profile: score.profile,
+    metrics: score.metrics,
+    penalties: score.penalties,
+  };
+}
+
+function lintCounts(report: LayoutLintReport) {
+  return {
+    issueCount: report.issueCount,
+    warningCount: report.warningCount,
+    errorCount: report.errorCount,
+    countsByCode: report.countsByCode,
+  };
+}
+
+function planSummary(plan: AutoFixLayoutPlan) {
+  return {
+    changed: plan.changed,
+    iterations: plan.iterations,
+    converged: plan.converged,
+    stopReason: plan.stopReason,
+    operationsCount: plan.operations.length,
+    lockedNodeIds: plan.lockedNodeIds,
+    lockedGroupIds: plan.lockedGroupIds,
+    beforeLint: lintCounts(plan.beforeLint),
+    afterLint: lintCounts(plan.afterLint),
+    before: scoreSummary(plan.beforeScore),
+    after: scoreSummary(plan.afterScore),
+    skippedReasons: plan.skippedReasons,
+  };
+}
+
+function resolveScoreProfile(io: CliIo, value: string | undefined): LayoutScoreProfile | undefined {
+  const profile = value ?? 'default';
+  if (!LAYOUT_SCORE_PROFILES.includes(profile as LayoutScoreProfile)) {
+    io.stderr(`未知的评分配置: ${profile}（可选 ${LAYOUT_SCORE_PROFILES.join(' | ')}）`);
+    return undefined;
+  }
+  return profile as LayoutScoreProfile;
+}
 export async function runAgentCli(argv: string[], io: CliIo = defaultIo): Promise<number> {
   const [command, ...rest] = argv;
   if (!command || command === '--help' || command === '-h' || command === 'help') {
@@ -532,6 +483,23 @@ export async function runAgentCli(argv: string[], io: CliIo = defaultIo): Promis
       ...(extensionId ? { extension: extensionId } : {}),
     });
     emitJson(io, payload, flags.out);
+    return CLI_EXIT_CODES.ok;
+  }
+
+  if (command === 'presets') {
+    const extensions = extensionRegistry.list().map((extension) => ({
+      id: extension.id,
+      name: extension.name,
+      enabled: useFlowStore.getState().metadata.enabledExtensions.includes(extension.id),
+      presets: (extension.presets ?? []).map((preset) => ({
+        id: preset.id,
+        name: preset.name,
+        ...(preset.description ? { description: preset.description } : {}),
+      })),
+    }));
+    const corePresets = listCorePresets();
+    const presetTotal = corePresets.length + extensions.reduce((sum, extension) => sum + extension.presets.length, 0);
+    emitJson(io, { ok: true, total: presetTotal, corePresets, extensions }, flags.out);
     return CLI_EXIT_CODES.ok;
   }
 
@@ -592,6 +560,133 @@ export async function runAgentCli(argv: string[], io: CliIo = defaultIo): Promis
   const inputPath = stringFlag(flags.in) ?? positional[0];
   const presetId = stringFlag(flags.preset);
 
+  if (command === 'score') {
+    if (!inputPath) {
+      io.stderr('score 需要提供 --in <project.flow.json>');
+      return CLI_EXIT_CODES.usage;
+    }
+    const profile = resolveScoreProfile(io, stringFlag(flags.profile));
+    if (!profile) return CLI_EXIT_CODES.usage;
+    const minScore = numberFlag(flags['min-score']);
+    if (flags['min-score'] !== undefined && minScore === undefined) {
+      io.stderr('--min-score 需要一个 0-100 的数字');
+      return CLI_EXIT_CODES.usage;
+    }
+    if (minScore !== undefined && (minScore < 0 || minScore > 100)) {
+      io.stderr('--min-score 必须在 0-100 之间');
+      return CLI_EXIT_CODES.usage;
+    }
+    try {
+      const loaded = loadDocument(io, inputPath);
+      const project = deserializeFlowProject(loaded.text);
+      const score = scoreLayoutQuality(project, { profile });
+      const meetsMinScore = minScore === undefined ? undefined : score.score >= minScore;
+      emitJson(io, {
+        ok: true,
+        fileHash: loaded.fileHash,
+        ...score,
+        ...(minScore !== undefined ? { minScore, meetsMinScore } : {}),
+      }, flags.out);
+      return meetsMinScore === false ? CLI_EXIT_CODES.usage : CLI_EXIT_CODES.ok;
+    } catch (error) {
+      io.stderr(`score 失败: ${errorMessage(error)}`);
+      return CLI_EXIT_CODES.usage;
+    }
+  }
+
+  if (command === 'auto-fix') {
+    if (!inputPath) {
+      io.stderr('auto-fix 需要提供 --in <project.flow.json>');
+      return CLI_EXIT_CODES.usage;
+    }
+    const profile = resolveScoreProfile(io, stringFlag(flags.profile));
+    if (!profile) return CLI_EXIT_CODES.usage;
+    const requestedMaxIterations = numberFlag(flags['max-iterations']);
+    if (flags['max-iterations'] !== undefined
+      && (requestedMaxIterations === undefined || !Number.isInteger(requestedMaxIterations) || requestedMaxIterations < 0)) {
+      io.stderr('--max-iterations 需要一个非负整数');
+      return CLI_EXIT_CODES.usage;
+    }
+    const maxIterations = requestedMaxIterations === undefined
+      ? DEFAULT_AUTO_FIX_ITERATIONS
+      : Math.min(requestedMaxIterations, MAX_AUTO_FIX_ITERATIONS);
+    const expectedHash = normalizeHash(flags['expected-hash']);
+    const dryRun = flags['dry-run'] === true;
+    try {
+      const loaded = loadDocument(io, inputPath);
+      if (expectedHash !== undefined && expectedHash !== loaded.fileHash) {
+        emitJson(io, {
+          ok: false,
+          code: 'HASH_CONFLICT',
+          error: '输入文件哈希与 expectedHash 不一致，请重新读取后再提交',
+          expectedHash,
+          currentHash: loaded.fileHash,
+          fileHash: loaded.fileHash,
+        });
+        return CLI_EXIT_CODES.hashConflict;
+      }
+      const project = deserializeFlowProject(loaded.text);
+      const plan = planAutoFixLayout(project, {
+        profile,
+        maxIterations,
+        lockedNodeIds: splitListFlag(flags['lock-nodes']),
+        lockedGroupIds: splitListFlag(flags['lock-groups']),
+        allowResize: flags['no-resize'] !== true,
+        allowPortReorientation: flags['no-port-reorient'] !== true,
+        allowGroupExpansion: flags['no-group-expand'] !== true,
+      });
+      const targetPath = stringFlag(flags.out) ?? inputPath;
+      const inPlace = path.resolve(targetPath) === path.resolve(inputPath);
+      if (dryRun || !plan.changed) {
+        emitJson(io, {
+          ok: true,
+          dryRun,
+          target: targetPath,
+          wouldWrite: plan.changed,
+          written: false,
+          maxIterations,
+          ...planSummary(plan),
+          fileHash: loaded.fileHash,
+        });
+        return CLI_EXIT_CODES.ok;
+      }
+      // 原地写回即使未显式传 --expected-hash，也用读取时的快照哈希做锁内校验。
+      const writeExpectedHash = inPlace ? (expectedHash ?? loaded.fileHash) : undefined;
+      const write = await writeProjectFileAtomic({
+        path: targetPath,
+        project: plan.fixedProject,
+        ...(writeExpectedHash !== undefined ? { expectedHash: writeExpectedHash } : {}),
+      });
+      if (!write.ok) {
+        emitJson(io, {
+          ok: false,
+          code: write.code,
+          error: write.error,
+          expectedHash: write.expectedHash,
+          previousHash: write.previousHash,
+        });
+        if (write.code === 'HASH_CONFLICT') return CLI_EXIT_CODES.hashConflict;
+        if (write.code === 'LOCK_TIMEOUT') return CLI_EXIT_CODES.lockTimeout;
+        return CLI_EXIT_CODES.usage;
+      }
+      emitJson(io, {
+        ok: true,
+        dryRun: false,
+        target: write.path,
+        inPlace,
+        hashGuarded: writeExpectedHash !== undefined,
+        written: true,
+        maxIterations,
+        ...planSummary(plan),
+        previousHash: write.previousHash,
+        fileHash: write.fileHash,
+      });
+      return CLI_EXIT_CODES.ok;
+    } catch (error) {
+      io.stderr(`auto-fix 失败: ${errorMessage(error)}`);
+      return CLI_EXIT_CODES.usage;
+    }
+  }
   if (command === 'validate') {
     if (!inputPath) {
       io.stderr('validate 需要提供 --in <project.flow.json>');
@@ -750,12 +845,11 @@ export async function runAgentCli(argv: string[], io: CliIo = defaultIo): Promis
       // 原地写回时，即使未显式传 --expected-hash，也用读取时的哈希在锁内校验：
       // 读取后若有其它进程提交了修改，这里返回 HASH_CONFLICT 而不是覆盖较新改动。
       const writeExpectedHash = expectedHash ?? (inPlace ? loaded.fileHash : undefined);
-      const write = await writeFileAtomic({
-        targetPath,
-        data: encodeUtf8(exported.json),
-        expectedHash: writeExpectedHash,
-        verifyPath: writeExpectedHash !== undefined ? inPath : targetPath,
-        lockTimeoutMs,
+      const write = await writeProjectFileAtomic({
+        path: targetPath,
+        project: exported.project,
+        ...(writeExpectedHash !== undefined ? { expectedHash: writeExpectedHash } : {}),
+        ...(lockTimeoutMs !== undefined ? { lockTimeoutMs } : {}),
       });
       if (!write.ok) {
         emitJson(io, {
@@ -773,7 +867,7 @@ export async function runAgentCli(argv: string[], io: CliIo = defaultIo): Promis
 
       emitJson(io, {
         ok: true,
-        target: write.target,
+        target: write.path,
         inPlace,
         hashGuarded: writeExpectedHash !== undefined,
         documentRevision: applied.documentRevision,
@@ -815,10 +909,6 @@ export async function runAgentCli(argv: string[], io: CliIo = defaultIo): Promis
       io.stderr('render-png 需要提供 --in <project.flow.json> 或 --preset <presetId>');
       return CLI_EXIT_CODES.usage;
     }
-    if (!io.writeFileBytes) {
-      io.stderr('当前 CLI IO 不支持写出二进制文件，无法导出 PNG');
-      return CLI_EXIT_CODES.usage;
-    }
 
     await refreshPipelineEvaluation();
     const svg = api.exportSvg().svg;
@@ -843,15 +933,19 @@ export async function runAgentCli(argv: string[], io: CliIo = defaultIo): Promis
         detectSystemFonts: flags['no-system-fonts'] !== true,
         allowLocalImageFiles: flags['allow-local-images'] === true,
       });
-      io.writeFileBytes(outPath, result.png);
+      const write = await writeBinaryFileAtomic({ path: outPath, bytes: result.png });
+      if (!write.ok) {
+        emitJson(io, { ok: false, code: write.code, error: write.error });
+        return CLI_EXIT_CODES.usage;
+      }
       emitJson(io, {
         ok: true,
-        out: outPath,
+        out: write.path,
         width: result.width,
         height: result.height,
         scale: result.scale,
         byteLength: result.byteLength,
-        fileHash: result.sha256,
+        fileHash: write.fileHash,
         background: result.background,
         fonts: {
           files: result.fonts.files,
@@ -912,17 +1006,10 @@ export async function runAgentCli(argv: string[], io: CliIo = defaultIo): Promis
   return CLI_EXIT_CODES.usage;
 }
 
-const currentScriptPath = path.resolve(fileURLToPath(import.meta.url));
-const isVitest = Boolean(process.env?.VITEST);
-const matchedArgIndex = !isVitest
-  ? [1, 2].find((idx) => {
-      const arg = process.argv[idx];
-      return typeof arg === 'string' && arg.length > 0 && path.resolve(arg) === currentScriptPath;
-    })
-  : undefined;
-
-if (matchedArgIndex !== undefined) {
-  void runAgentCli(process.argv.slice(matchedArgIndex + 1)).then((exitCode) => {
-    process.exitCode = exitCode;
-  });
+/**
+ * 无状态 CLI 入口：不再通过 `process.argv` 与 `import.meta.url` 比较来猜测是否被直接执行。
+ * 打包产物、`node_modules/.bin` 符号链接与 `vite-node` 开发模式都由薄入口无条件调用本函数。
+ */
+export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
+  return runAgentCli(argv);
 }
