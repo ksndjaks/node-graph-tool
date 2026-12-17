@@ -2028,12 +2028,12 @@ export function InspectorPanel() {
   const selectedTransformCount = selection.nodeIds.length + selection.stickyIds.length;
 
   return (
-    <aside className="flex w-72 shrink-0 flex-col border-l border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 xl:w-80" aria-label="属性检查器">
+    <aside className="flex h-full min-h-0 w-72 shrink-0 flex-col border-l border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 xl:w-80" aria-label="属性检查器">
       <div className="flex h-12 shrink-0 items-center justify-between border-b border-slate-200 px-4 dark:border-slate-800">
         <h2 className="text-xs font-semibold text-slate-800 dark:text-slate-100">检查器</h2>
         <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] tabular-nums text-slate-600 dark:bg-slate-800 dark:text-slate-300">{selectedCount}</span>
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
         {primary && selectedTransformCount >= 2 ? (
           <Section title={`多选排版 (${selectedTransformCount})`}>
             <QuickAlignSection count={selectedTransformCount} />

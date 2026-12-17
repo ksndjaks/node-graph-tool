@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useReactFlow, type ReactFlowInstance } from '@xyflow/react';
 import {
   Activity,
@@ -25,6 +25,8 @@ import {
   MoveHorizontal,
   MoveRight,
   Network,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   Search,
   Settings2,
@@ -243,6 +245,21 @@ export function NodePalette() {
   const removeTemplate = useCustomTemplateStore((state) => state.removeTemplate);
   const [query, setQuery] = useState('');
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  // 收起态与右侧停靠区一致：默认展开 w-60，收起为 44px 窄条，状态保留在组件内。
+  const [paletteOpen, setPaletteOpen] = useState(true);
+  const [focusSearchOnOpen, setFocusSearchOnOpen] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!paletteOpen || !focusSearchOnOpen) return;
+    searchInputRef.current?.focus();
+    setFocusSearchOnOpen(false);
+  }, [paletteOpen, focusSearchOnOpen]);
+
+  const openPaletteWithSearch = () => {
+    setPaletteOpen(true);
+    setFocusSearchOnOpen(true);
+  };
 
   const availableDefinitions = useMemo(() => {
     const byType = new Map<string, NodeTypeDefinition>();
@@ -421,51 +438,99 @@ export function NodePalette() {
   };
 
   return (
-    <aside className="flex w-60 shrink-0 flex-col border-r border-slate-200 bg-slate-50/90 transition-colors dark:border-slate-700/80 dark:bg-slate-900" aria-label="节点库">
-      <div className="border-b border-slate-200 px-3 py-3 dark:border-slate-700/80">
-        <div className="flex items-center justify-between">
-          <h2 className="text-xs font-semibold tracking-wide text-slate-700 dark:text-slate-200">节点库</h2>
-          <span className="rounded-full bg-slate-200/80 px-2 py-0.5 text-[11px] font-medium tabular-nums text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+    <aside
+      className={`flex min-h-0 shrink-0 flex-col border-r border-slate-200 bg-slate-50/90 transition-colors dark:border-slate-700/80 dark:bg-slate-900 ${
+        paletteOpen ? 'w-60' : 'w-11'
+      }`}
+      aria-label="节点库"
+    >
+      {paletteOpen ? (
+        <>
+          <div className="border-b border-slate-200 px-3 py-3 dark:border-slate-700/80">
+            <div className="flex items-center justify-between gap-1">
+              <h2 className="text-xs font-semibold tracking-wide text-slate-700 dark:text-slate-200">节点库</h2>
+              <div className="flex items-center gap-1">
+                <span className="rounded-full bg-slate-200/80 px-2 py-0.5 text-[11px] font-medium tabular-nums text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                  {totalCount}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setPaletteOpen(false)}
+                  className="flex h-7 w-7 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                  title="收起节点库"
+                  aria-label="收起节点库"
+                >
+                  <PanelLeftClose size={14} />
+                </button>
+              </div>
+            </div>
+            <label className="mt-2.5 flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 focus-within:border-indigo-400 focus-within:ring-2 focus-within:ring-indigo-500/10 dark:border-slate-700 dark:bg-slate-800">
+              <span className="sr-only">搜索节点</span>
+              <Search size={13} className="text-slate-400" />
+              <input
+                ref={searchInputRef}
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder="搜索节点"
+                className="w-full bg-transparent text-xs text-slate-700 outline-none placeholder:text-slate-400 dark:text-slate-200 dark:placeholder:text-slate-500"
+                aria-label="搜索节点"
+              />
+            </label>
+          </div>
+    
+          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-3 py-3">
+            {Object.entries(groupedNodes).map(([group, items]) => (
+              renderGroupSection(group, items, group === '通用图形')
+            ))}
+    
+            {Object.keys(groupedNodes).length === 0 ? (
+              <div className="rounded-lg border border-dashed border-slate-200 bg-white/60 px-3 py-6 text-center text-[11px] text-slate-500 dark:border-slate-700 dark:bg-slate-800/40 dark:text-slate-400">
+                没有匹配的节点
+              </div>
+            ) : null}
+    
+            {renderGroupSection('画布工具', [
+              { kind: 'sticky', label: '便利贴', description: 'Markdown 批注与灵感', accentColor: '#f59e0b' },
+              { kind: 'group', label: '分组框', description: '框选并组织节点', accentColor: '#3b82f6' },
+            ])}
+          </div>
+    
+          <div className="border-t border-slate-200 px-3 py-2.5 text-[11px] leading-4 text-slate-500 dark:border-slate-700/80 dark:text-slate-400">
+            <div className="flex items-center gap-1.5"><Plus size={12} />点击添加，或拖入画布</div>
+            <div className="mt-1 flex items-center gap-1.5">
+              <span className="h-2 w-2 rounded-full bg-emerald-500" />
+              {enabledExtensions.length === 0 ? '纯通用编排模式' : `已启用 ${enabledExtensions.length} 个扩展`}
+            </div>
+          </div>
+        </>
+      ) : (
+        <div className="flex min-h-0 flex-1 flex-col items-center gap-1 py-2">
+          <button
+            type="button"
+            onClick={() => setPaletteOpen(true)}
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-600 transition-colors hover:bg-slate-200/70 hover:text-indigo-600 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-indigo-300"
+            title="展开节点库"
+            aria-label="展开节点库"
+          >
+            <PanelLeftOpen size={15} />
+          </button>
+          <button
+            type="button"
+            onClick={openPaletteWithSearch}
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-600 transition-colors hover:bg-slate-200/70 hover:text-indigo-600 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-indigo-300"
+            title="搜索节点"
+            aria-label="展开节点库并聚焦搜索框"
+          >
+            <Search size={14} />
+          </button>
+          <span className="mt-2 text-[11px] font-medium tracking-[0.2em] text-slate-500 [writing-mode:vertical-rl] dark:text-slate-400">
+            节点库
+          </span>
+          <span className="mt-auto pb-1 text-[11px] font-medium tabular-nums text-slate-600 dark:text-slate-300" title={`可用节点 ${totalCount} 个`}>
             {totalCount}
           </span>
         </div>
-        <label className="mt-2.5 flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 focus-within:border-indigo-400 focus-within:ring-2 focus-within:ring-indigo-500/10 dark:border-slate-700 dark:bg-slate-800">
-          <span className="sr-only">搜索节点</span>
-          <Search size={13} className="text-slate-400" />
-          <input
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder="搜索节点"
-            className="w-full bg-transparent text-xs text-slate-700 outline-none placeholder:text-slate-400 dark:text-slate-200 dark:placeholder:text-slate-500"
-            aria-label="搜索节点"
-          />
-        </label>
-      </div>
-
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-3">
-        {Object.entries(groupedNodes).map(([group, items]) => (
-          renderGroupSection(group, items, group === '通用图形')
-        ))}
-
-        {Object.keys(groupedNodes).length === 0 ? (
-          <div className="rounded-lg border border-dashed border-slate-200 bg-white/60 px-3 py-6 text-center text-[11px] text-slate-500 dark:border-slate-700 dark:bg-slate-800/40 dark:text-slate-400">
-            没有匹配的节点
-          </div>
-        ) : null}
-
-        {renderGroupSection('画布工具', [
-          { kind: 'sticky', label: '便利贴', description: 'Markdown 批注与灵感', accentColor: '#f59e0b' },
-          { kind: 'group', label: '分组框', description: '框选并组织节点', accentColor: '#3b82f6' },
-        ])}
-      </div>
-
-      <div className="border-t border-slate-200 px-3 py-2.5 text-[11px] leading-4 text-slate-500 dark:border-slate-700/80 dark:text-slate-400">
-        <div className="flex items-center gap-1.5"><Plus size={12} />点击添加，或拖入画布</div>
-        <div className="mt-1 flex items-center gap-1.5">
-          <span className="h-2 w-2 rounded-full bg-emerald-500" />
-          {enabledExtensions.length === 0 ? '纯通用编排模式' : `已启用 ${enabledExtensions.length} 个扩展`}
-        </div>
-      </div>
+      )}
     </aside>
   );
 }

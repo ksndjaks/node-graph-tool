@@ -279,7 +279,7 @@ function RightUnifiedDock({
             aria-hidden={activeTab !== 'inspector'}
             className={
               activeTab === 'inspector'
-                ? 'flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden [&>aside]:!w-full [&>aside]:xl:!w-full [&>aside]:!border-l-0 [&>aside]:min-w-0 [&>aside]:flex-1'
+                ? 'flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden [&>aside]:!w-full [&>aside]:xl:!w-full [&>aside]:!border-l-0 [&>aside]:min-w-0 [&>aside]:flex-1 [&>aside]:min-h-0 [&>aside]:h-full'
                 : 'hidden'
             }
           >
@@ -316,7 +316,7 @@ function LeftSideAdditionalPanels({
 
   return (
     <aside
-      className="flex w-64 shrink-0 flex-col gap-2 overflow-y-auto border-r border-slate-200 bg-slate-50 p-2 dark:border-slate-700/80 dark:bg-slate-900"
+      className="flex min-h-0 w-64 shrink-0 flex-col gap-2 overflow-y-auto overscroll-contain border-r border-slate-200 bg-slate-50 p-2 dark:border-slate-700/80 dark:bg-slate-900"
       aria-label="左侧扩展面板"
     >
       {panels.map(({ key, panel }) => (
@@ -529,7 +529,7 @@ function Workspace() {
       <div className="flex min-h-0 flex-1">
         <NodePalette />
         <LeftSideAdditionalPanels panels={panelGroups.left} context={extensionContext} />
-        <main className="relative flex min-w-0 flex-1 flex-col">
+        <main className="relative flex min-h-0 min-w-0 flex-1 flex-col">
           <div className="min-h-0 flex-1">
             <FlowCanvas onExport={handleExport} onNotice={showToast} />
           </div>
